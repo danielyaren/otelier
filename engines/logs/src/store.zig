@@ -121,7 +121,9 @@ pub const Store = struct {
         self.label_index.deinit();
         self.chunks.deinit(self.allocator);
 
-        self.flushWal() catch {};
+        self.flushWal() catch |err| {
+            std.log.warn("logs WAL flush during deinit failed: {s}", .{@errorName(err)});
+        };
         self.wal_buf.deinit(self.allocator);
         self.chunks_file.close(self.io);
         self.wal_file.close(self.io);

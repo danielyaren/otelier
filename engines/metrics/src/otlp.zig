@@ -2,6 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const common = @import("common");
+const cjson = common.json;
 const store_mod = @import("store.zig");
 const Store = store_mod.Store;
 const Label = store_mod.Label;
@@ -22,18 +24,18 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
     for (res_metrics.items) |rm_item| {
         if (rm_item != .object) continue;
         const rm = rm_item.object;
-        const service_name = extractServiceName(rm);
+        const service_name = cjson.extractServiceName(rm);
 
-        for (jsonArr(rm, "scopeMetrics") orelse continue) |sm_val| {
+        for (cjson.arr(rm, "scopeMetrics") orelse continue) |sm_val| {
             if (sm_val != .object) continue;
-            for (jsonArr(sm_val.object, "metrics") orelse continue) |m_val| {
+            for (cjson.arr(sm_val.object, "metrics") orelse continue) |m_val| {
                 if (m_val != .object) continue;
                 const mobj = m_val.object;
-                const name = jsonStr(mobj, "name") orelse continue;
+                const name = cjson.str(mobj, "name") orelse continue;
 
                 const dps = blk: {
-                    if (jsonObj(mobj, "gauge")) |g| break :blk jsonArr(g, "dataPoints");
-                    if (jsonObj(mobj, "sum")) |s| break :blk jsonArr(s, "dataPoints");
+                    if (cjson.obj(mobj, "gauge")) |g| break :blk cjson.arr(g, "dataPoints");
+                    if (cjson.obj(mobj, "sum")) |s| break :blk cjson.arr(s, "dataPoints");
                     break :blk null;
                 } orelse continue;
 
@@ -45,11 +47,11 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
 
                     lbls.clearRetainingCapacity();
                     try lbls.append(allocator, .{ .key = "service", .value = service_name });
-                    for (jsonArr(dp, "attributes") orelse &.{}) |av| {
+                    for (cjson.arr(dp, "attributes") orelse &.{}) |av| {
                         if (av != .object) continue;
-                        const k = jsonStr(av.object, "key") orelse continue;
-                        const vv = jsonObj(av.object, "value") orelse continue;
-                        if (jsonStr(vv, "stringValue")) |sv| {
+                        const k = cjson.str(av.object, "key") orelse continue;
+                        const vv = cjson.obj(av.object, "value") orelse continue;
+                        if (cjson.str(vv, "stringValue")) |sv| {
                             try lbls.append(allocator, .{ .key = k, .value = sv });
                         }
                     }
@@ -60,34 +62,6 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
         }
     }
     return ingested;
-}
-
-fn jsonObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
-    const v = obj.get(key) orelse return null;
-    return if (v == .object) v.object else null;
-}
-
-fn jsonArr(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
-    const v = obj.get(key) orelse return null;
-    return if (v == .array) v.array.items else null;
-}
-
-fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-fn extractServiceName(parent: std.json.ObjectMap) []const u8 {
-    const res = jsonObj(parent, "resource") orelse return "unknown";
-    const attrs = jsonArr(res, "attributes") orelse return "unknown";
-    for (attrs) |item| {
-        if (item != .object) continue;
-        const key = jsonStr(item.object, "key") orelse continue;
-        if (!std.mem.eql(u8, key, "service.name")) continue;
-        const val = jsonObj(item.object, "value") orelse continue;
-        if (jsonStr(val, "stringValue")) |sv| return sv;
-    }
-    return "unknown";
 }
 
 fn parseTsMs(io: Io, val: ?std.json.Value) i64 {
@@ -130,7 +104,7 @@ pub fn buildQueryJson(allocator: Allocator, store: *Store, expr: []const u8, sta
     for (series, 0..) |s, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"metric\":");
-        try appendJsonString(allocator, &buf, s.metric);
+        try cjson.appendJsonString(allocator, &buf, s.metric);
         try buf.appendSlice(allocator, ",\"samples\":[");
         for (s.samples, 0..) |pt, j| {
             if (j > 0) try buf.append(allocator, ',');
@@ -217,7 +191,7 @@ pub fn buildNamesJson(allocator: Allocator, store: *const Store) ![]u8 {
     try buf.appendSlice(allocator, "{\"names\":[");
     for (names, 0..) |n, i| {
         if (i > 0) try buf.append(allocator, ',');
-        try appendJsonString(allocator, &buf, n);
+        try cjson.appendJsonString(allocator, &buf, n);
     }
     try buf.appendSlice(allocator, "]}");
     return buf.toOwnedSlice(allocator);
@@ -230,27 +204,4 @@ pub fn buildStatsJson(allocator: Allocator, store: *const Store) ![]u8 {
         "{{\"series\":{d},\"chunks\":{d},\"samples\":{d},\"raw_bytes\":{d},\"encoded_bytes\":{d},\"compression_ratio\":{d:.2}}}",
         .{ st.series_count, st.chunk_count, st.sample_count, st.total_raw_bytes, st.total_encoded_bytes, st.compressionRatio() },
     );
-}
-
-fn appendJsonString(allocator: Allocator, buf: *std.ArrayList(u8), s: []const u8) !void {
-    try buf.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    var esc: [6]u8 = undefined;
-                    const formatted = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try buf.appendSlice(allocator, formatted);
-                } else {
-                    try buf.append(allocator, c);
-                }
-            },
-        }
-    }
-    try buf.append(allocator, '"');
 }

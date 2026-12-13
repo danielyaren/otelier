@@ -57,13 +57,13 @@ pub const Stores = struct {
 
     pub fn flushAll(self: *Stores, io: Io) void {
         self.logs_mu.lockUncancelable(io);
-        self.logs.flush() catch {};
+        self.logs.flush() catch |err| std.log.warn("logs flush failed: {s}", .{@errorName(err)});
         self.logs_mu.unlock(io);
         self.traces_mu.lockUncancelable(io);
-        self.traces.flush() catch {};
+        self.traces.flush() catch |err| std.log.warn("traces flush failed: {s}", .{@errorName(err)});
         self.traces_mu.unlock(io);
         self.metrics_mu.lockUncancelable(io);
-        self.metrics.flush() catch {};
+        self.metrics.flush() catch |err| std.log.warn("metrics flush failed: {s}", .{@errorName(err)});
         self.metrics_mu.unlock(io);
     }
 
@@ -85,20 +85,29 @@ pub const Stores = struct {
         {
             self.logs_mu.lockUncancelable(io);
             defer self.logs_mu.unlock(io);
-            self.logs.flush() catch {};
-            total += self.logs.prune(min_log_ts, log_cap) catch 0;
+            self.logs.flush() catch |err| std.log.warn("logs flush before prune failed: {s}", .{@errorName(err)});
+            total += self.logs.prune(min_log_ts, log_cap) catch |err| blk: {
+                std.log.warn("logs prune failed: {s}", .{@errorName(err)});
+                break :blk 0;
+            };
         }
         {
             self.traces_mu.lockUncancelable(io);
             defer self.traces_mu.unlock(io);
-            self.traces.flush() catch {};
-            total += self.traces.prune(min_trace_ns, trace_cap) catch 0;
+            self.traces.flush() catch |err| std.log.warn("traces flush before prune failed: {s}", .{@errorName(err)});
+            total += self.traces.prune(min_trace_ns, trace_cap) catch |err| blk: {
+                std.log.warn("traces prune failed: {s}", .{@errorName(err)});
+                break :blk 0;
+            };
         }
         {
             self.metrics_mu.lockUncancelable(io);
             defer self.metrics_mu.unlock(io);
-            self.metrics.flush() catch {};
-            total += self.metrics.prune(min_metric_ms, metric_cap) catch 0;
+            self.metrics.flush() catch |err| std.log.warn("metrics flush before prune failed: {s}", .{@errorName(err)});
+            total += self.metrics.prune(min_metric_ms, metric_cap) catch |err| blk: {
+                std.log.warn("metrics prune failed: {s}", .{@errorName(err)});
+                break :blk 0;
+            };
         }
         if (total > 0) {
             _ = self.pruned_total.fetchAdd(@intCast(total), .monotonic);

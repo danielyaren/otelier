@@ -3,6 +3,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const common = @import("common");
+const chttp = common.http;
+const cjson = common.json;
 const logs_mod = @import("logs");
 const metrics_mod = @import("metrics");
 const traces_mod = @import("traces");
@@ -16,7 +19,6 @@ const scrub_mod = @import("scrub.zig");
 const stores_mod = @import("stores.zig");
 const supervisor_mod = @import("supervisor.zig");
 
-const Forwarder = forwarder_mod.Forwarder;
 const PolicyProxy = proxy_mod.PolicyProxy;
 const Stores = stores_mod.Stores;
 const Supervisor = supervisor_mod.Supervisor;
@@ -48,17 +50,39 @@ fn setUmask(mode: u32) u32 {
     return 0o022;
 }
 
-fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
-    const tv: std.posix.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
-    const bytes = std.mem.asBytes(&tv);
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
-}
-
 const HttpConfig = struct {
     bind_host: []const u8,
     auth_token: ?[]const u8 = null,
     cors_origin: ?[]const u8 = null,
+};
+
+const SidecarOptions = struct {
+    dir_path: []const u8 = "./otelier_data",
+    host: []const u8 = "127.0.0.1",
+    port: u16 = 4318,
+    max_mb: u64 = 32,
+    ttl_sec: i64 = 1800,
+    fwd_cfg: forwarder_mod.Config = .{
+        .sample_ok = 0.1,
+        .always_on_error = true,
+    },
+    extra_headers_buf: [16]forwarder_mod.HeaderSpec = undefined,
+    extra_headers_len: usize = 0,
+    cli_scrub_prefixes_buf: [16]scrub_mod.PrefixRule = undefined,
+    cli_scrub_prefixes_len: usize = 0,
+    config_path: ?[]const u8 = null,
+    cli_set_sample_ok: bool = false,
+    cli_set_no_always_on_error: bool = false,
+    cli_set_scrub_secrets: bool = false,
+    cli_set_no_scrub_bearer: bool = false,
+    cli_set_no_scrub_aws: bool = false,
+    cli_set_no_scrub_defaults: bool = false,
+    cli_set_max_mb: bool = false,
+    cli_set_ttl: bool = false,
+    auth_token: ?[]const u8 = null,
+    cors_origin: ?[]const u8 = null,
+    proxy_cfg: proxy_mod.ProxyConfig = .{},
+    child_argv: ?[]const []const u8 = null,
 };
 
 pub fn main(init: std.process.Init) !void {
@@ -94,7 +118,7 @@ pub fn main(init: std.process.Init) !void {
 
 fn printUsage(out: *Io.Writer) !void {
     try out.print(
-        \\otelier — lightweight AI agent telemetry sidecar, OTLP forwarder, and local MCP flight recorder
+        \\otelier — OpenTelemetry sidecar for AI agents
         \\
         \\Usage:
         \\  otelier sidecar [--dir ./otelier_data] [--host 127.0.0.1] [--port 4318] [--forward <url>] [--sample-ok 0.1] [-- <cmd...>]
@@ -135,190 +159,126 @@ fn retentionWatchdog(io: Io, stores: *Stores) void {
     }
 }
 
-fn cmdSidecar(
-    allocator: Allocator,
-    io: Io,
+fn parseSidecarOptions(
     environ_map: *const std.process.Environ.Map,
     args: []const []const u8,
-    out: *Io.Writer,
-) !void {
-    var dir_path: []const u8 = "./otelier_data";
-    var host: []const u8 = "127.0.0.1";
-    var port: u16 = 4318;
-    var max_mb: u64 = 32;
-    var ttl_sec: i64 = 1800;
-    var fwd_cfg: forwarder_mod.Config = .{
-        .sample_ok = 0.1,
-        .always_on_error = true,
+) !SidecarOptions {
+    var opts: SidecarOptions = .{
+        .auth_token = environ_map.get("OTELIER_AUTH_TOKEN"),
     };
-    var extra_headers_buf: [16]forwarder_mod.HeaderSpec = undefined;
-    var extra_headers_len: usize = 0;
-    var cli_scrub_prefixes_buf: [16]scrub_mod.PrefixRule = undefined;
-    var cli_scrub_prefixes_len: usize = 0;
-    var config_path: ?[]const u8 = null;
-    var cli_set_sample_ok = false;
-    var cli_set_no_always_on_error = false;
-    var cli_set_scrub_secrets = false;
-    var cli_set_no_scrub_bearer = false;
-    var cli_set_no_scrub_aws = false;
-    var cli_set_no_scrub_defaults = false;
-    var cli_set_max_mb = false;
-    var cli_set_ttl = false;
-    var auth_token: ?[]const u8 = environ_map.get("OTELIER_AUTH_TOKEN");
-    var cors_origin: ?[]const u8 = null;
-    var proxy_cfg: proxy_mod.ProxyConfig = .{};
-    var child_argv: ?[]const []const u8 = null;
 
     if (environ_map.get("OTELIER_FORWARD_HEADER")) |env_hdr| {
         if (forwarder_mod.parseHeaderSpec(env_hdr)) |hs| {
-            if (extra_headers_len < extra_headers_buf.len) {
-                extra_headers_buf[extra_headers_len] = hs;
-                extra_headers_len += 1;
-            }
+            opts.extra_headers_buf[0] = hs;
+            opts.extra_headers_len = 1;
         }
     }
 
     var i: usize = 0;
     while (i < args.len) : (i += 1) {
         if (std.mem.eql(u8, args[i], "--")) {
-            if (i + 1 < args.len) child_argv = args[i + 1 ..];
+            if (i + 1 < args.len) opts.child_argv = args[i + 1 ..];
             break;
         } else if (std.mem.eql(u8, args[i], "--config") and i + 1 < args.len) {
             i += 1;
-            config_path = args[i];
+            opts.config_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--dir") and i + 1 < args.len) {
             i += 1;
-            dir_path = args[i];
+            opts.dir_path = args[i];
         } else if (std.mem.eql(u8, args[i], "--host") and i + 1 < args.len) {
             i += 1;
-            host = args[i];
+            opts.host = args[i];
         } else if (std.mem.eql(u8, args[i], "--port") and i + 1 < args.len) {
             i += 1;
-            port = try std.fmt.parseInt(u16, args[i], 10);
+            opts.port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--forward") and i + 1 < args.len) {
             i += 1;
-            fwd_cfg.endpoint = args[i];
+            opts.fwd_cfg.endpoint = args[i];
         } else if (std.mem.eql(u8, args[i], "--forward-header") and i + 1 < args.len) {
             i += 1;
-            if (forwarder_mod.parseHeaderSpec(args[i])) |hs| {
-                if (extra_headers_len < extra_headers_buf.len) {
-                    extra_headers_buf[extra_headers_len] = hs;
-                    extra_headers_len += 1;
-                }
-            } else {
-                return error.InvalidForwardHeader;
+            const hs = forwarder_mod.parseHeaderSpec(args[i]) orelse return error.InvalidForwardHeader;
+            if (opts.extra_headers_len < opts.extra_headers_buf.len) {
+                opts.extra_headers_buf[opts.extra_headers_len] = hs;
+                opts.extra_headers_len += 1;
             }
         } else if (std.mem.eql(u8, args[i], "--sample-ok") and i + 1 < args.len) {
             i += 1;
-            fwd_cfg.sample_ok = try std.fmt.parseFloat(f64, args[i]);
-            cli_set_sample_ok = true;
+            opts.fwd_cfg.sample_ok = try std.fmt.parseFloat(f64, args[i]);
+            opts.cli_set_sample_ok = true;
         } else if (std.mem.eql(u8, args[i], "--no-always-on-error")) {
-            fwd_cfg.always_on_error = false;
-            cli_set_no_always_on_error = true;
+            opts.fwd_cfg.always_on_error = false;
+            opts.cli_set_no_always_on_error = true;
         } else if (std.mem.eql(u8, args[i], "--scrub-secrets")) {
-            fwd_cfg.scrub_secrets = true;
-            cli_set_scrub_secrets = true;
+            opts.fwd_cfg.scrub_secrets = true;
+            opts.cli_set_scrub_secrets = true;
         } else if (std.mem.eql(u8, args[i], "--scrub-prefix") and i + 1 < args.len) {
             i += 1;
             if (scrub_mod.parsePrefixRule(args[i])) |rule| {
-                if (cli_scrub_prefixes_len < cli_scrub_prefixes_buf.len) {
-                    cli_scrub_prefixes_buf[cli_scrub_prefixes_len] = rule;
-                    cli_scrub_prefixes_len += 1;
-                    fwd_cfg.scrub_secrets = true;
-                    cli_set_scrub_secrets = true;
+                if (opts.cli_scrub_prefixes_len < opts.cli_scrub_prefixes_buf.len) {
+                    opts.cli_scrub_prefixes_buf[opts.cli_scrub_prefixes_len] = rule;
+                    opts.cli_scrub_prefixes_len += 1;
+                    opts.fwd_cfg.scrub_secrets = true;
+                    opts.cli_set_scrub_secrets = true;
                 }
             }
         } else if (std.mem.eql(u8, args[i], "--no-scrub-bearer")) {
-            fwd_cfg.scrub_options.bearer = false;
-            cli_set_no_scrub_bearer = true;
+            opts.fwd_cfg.scrub_options.bearer = false;
+            opts.cli_set_no_scrub_bearer = true;
         } else if (std.mem.eql(u8, args[i], "--no-scrub-aws")) {
-            fwd_cfg.scrub_options.aws = false;
-            cli_set_no_scrub_aws = true;
+            opts.fwd_cfg.scrub_options.aws = false;
+            opts.cli_set_no_scrub_aws = true;
         } else if (std.mem.eql(u8, args[i], "--no-scrub-defaults")) {
-            fwd_cfg.scrub_options.defaults = false;
-            cli_set_no_scrub_defaults = true;
+            opts.fwd_cfg.scrub_options.defaults = false;
+            opts.cli_set_no_scrub_defaults = true;
         } else if (std.mem.eql(u8, args[i], "--auth-token") and i + 1 < args.len) {
             i += 1;
-            auth_token = if (args[i].len > 0) args[i] else null;
+            opts.auth_token = if (args[i].len > 0) args[i] else null;
         } else if (std.mem.eql(u8, args[i], "--cors-origin") and i + 1 < args.len) {
             i += 1;
-            cors_origin = if (args[i].len > 0 and forwarder_mod.isValidHeaderNameValue("access-control-allow-origin", args[i])) args[i] else null;
+            opts.cors_origin = if (args[i].len > 0 and forwarder_mod.isValidHeaderNameValue("access-control-allow-origin", args[i])) args[i] else null;
         } else if (std.mem.eql(u8, args[i], "--llm-proxy-port") and i + 1 < args.len) {
             i += 1;
-            proxy_cfg.port = try std.fmt.parseInt(u16, args[i], 10);
+            opts.proxy_cfg.port = try std.fmt.parseInt(u16, args[i], 10);
         } else if (std.mem.eql(u8, args[i], "--llm-upstream") and i + 1 < args.len) {
             i += 1;
-            proxy_cfg.upstream = args[i];
+            opts.proxy_cfg.upstream = args[i];
         } else if (std.mem.eql(u8, args[i], "--max-mb") and i + 1 < args.len) {
             i += 1;
-            max_mb = try std.fmt.parseInt(u64, args[i], 10);
-            cli_set_max_mb = true;
+            opts.max_mb = try std.fmt.parseInt(u64, args[i], 10);
+            opts.cli_set_max_mb = true;
         } else if (std.mem.eql(u8, args[i], "--ttl") and i + 1 < args.len) {
             i += 1;
-            ttl_sec = try std.fmt.parseInt(i64, args[i], 10);
-            cli_set_ttl = true;
+            opts.ttl_sec = try std.fmt.parseInt(i64, args[i], 10);
+            opts.cli_set_ttl = true;
         }
     }
 
-    if (auth_token) |tok| {
-        if (tok.len == 0) auth_token = null;
+    if (opts.auth_token) |tok| {
+        if (tok.len == 0) opts.auth_token = null;
     }
+    return opts;
+}
 
-    var file_cfg: ?config_mod.LoadedConfig = null;
-    defer if (file_cfg) |*fc| fc.deinit(allocator);
-    if (config_path) |cp| {
-        const loaded = try config_mod.loadFile(allocator, io, cp);
-        if (!cli_set_sample_ok) {
-            if (loaded.sample_ok) |v| fwd_cfg.sample_ok = v;
-        }
-        if (!cli_set_no_always_on_error) {
-            if (loaded.always_on_error) |v| fwd_cfg.always_on_error = v;
-        }
-        if (!cli_set_scrub_secrets) {
-            if (loaded.scrub_secrets) |v| fwd_cfg.scrub_secrets = v;
-        }
-        if (!cli_set_max_mb) {
-            if (loaded.max_mb) |v| max_mb = v;
-        }
-        if (!cli_set_ttl) {
-            if (loaded.ttl_sec) |v| ttl_sec = v;
-        }
-        file_cfg = loaded;
-    }
-
-    fwd_cfg.extra_headers = extra_headers_buf[0..extra_headers_len];
-
-    // Restrict runtime data directory/file creation to owner-only (0700 / 0600)
-    _ = setUmask(0o077);
-
-    var stores = try Stores.open(allocator, io, dir_path, fwd_cfg);
-    stores.max_bytes = max_mb *| 1024 *| 1024;
-    stores.ttl_sec = ttl_sec;
-    defer stores.deinit();
-    if (file_cfg) |*fc| {
-        try fc.applyToForwarder(
-            allocator,
-            &stores.forwarder,
-            fwd_cfg.sample_ok,
-            fwd_cfg.always_on_error,
-            fwd_cfg.scrub_secrets,
-        );
-    }
-
-    // Merge config file + CLI scrub toggles & custom prefixes
+fn configureScrubbing(
+    allocator: Allocator,
+    opts: *const SidecarOptions,
+    file_cfg: ?*const config_mod.LoadedConfig,
+    fwd: *forwarder_mod.Forwarder,
+) !void {
     var merged_rules: std.ArrayList(scrub_mod.PrefixRule) = .empty;
     defer merged_rules.deinit(allocator);
-    for (cli_scrub_prefixes_buf[0..cli_scrub_prefixes_len]) |r| {
+    for (opts.cli_scrub_prefixes_buf[0..opts.cli_scrub_prefixes_len]) |r| {
         try merged_rules.append(allocator, r);
     }
-    var scrub_bearer = fwd_cfg.scrub_options.bearer;
-    var scrub_aws = fwd_cfg.scrub_options.aws;
-    var scrub_defaults = fwd_cfg.scrub_options.defaults;
-    if (file_cfg) |*fc| {
+
+    var scrub_bearer = opts.fwd_cfg.scrub_options.bearer;
+    var scrub_aws = opts.fwd_cfg.scrub_options.aws;
+    var scrub_defaults = opts.fwd_cfg.scrub_options.defaults;
+    if (file_cfg) |fc| {
         if (fc.scrub.present) {
-            if (!cli_set_no_scrub_bearer) scrub_bearer = fc.scrub.bearer;
-            if (!cli_set_no_scrub_aws) scrub_aws = fc.scrub.aws;
-            if (!cli_set_no_scrub_defaults) scrub_defaults = fc.scrub.defaults;
+            if (!opts.cli_set_no_scrub_bearer) scrub_bearer = fc.scrub.bearer;
+            if (!opts.cli_set_no_scrub_aws) scrub_aws = fc.scrub.aws;
+            if (!opts.cli_set_no_scrub_defaults) scrub_defaults = fc.scrub.defaults;
             for (fc.scrub.prefixes) |r| {
                 try merged_rules.append(allocator, .{
                     .prefix = r.prefix,
@@ -328,15 +288,82 @@ fn cmdSidecar(
             }
         }
     }
-    if (fwd_cfg.scrub_secrets or merged_rules.items.len > 0 or (file_cfg != null and file_cfg.?.scrub.present)) {
-        stores.forwarder.setScrubOptions(
-            fwd_cfg.scrub_secrets,
+
+    if (opts.fwd_cfg.scrub_secrets or merged_rules.items.len > 0 or (file_cfg != null and file_cfg.?.scrub.present)) {
+        fwd.setScrubOptions(
+            opts.fwd_cfg.scrub_secrets,
             scrub_bearer,
             scrub_aws,
             scrub_defaults,
             merged_rules.items,
         );
     }
+}
+
+fn buildSanitizedChildEnv(
+    allocator: Allocator,
+    environ_map: *const std.process.Environ.Map,
+) !std.process.Environ.Map {
+    var child_env: std.process.Environ.Map = .init(allocator);
+    errdefer child_env.deinit();
+    for (environ_map.keys(), environ_map.values()) |k, v| {
+        if (std.mem.startsWith(u8, k, "OTELIER_")) continue;
+        try child_env.put(k, v);
+    }
+    return child_env;
+}
+
+fn cmdSidecar(
+    allocator: Allocator,
+    io: Io,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+    out: *Io.Writer,
+) !void {
+    var opts = try parseSidecarOptions(environ_map, args);
+
+    var file_cfg: ?config_mod.LoadedConfig = null;
+    defer if (file_cfg) |*fc| fc.deinit(allocator);
+    if (opts.config_path) |cp| {
+        const loaded = try config_mod.loadFile(allocator, io, cp);
+        if (!opts.cli_set_sample_ok) {
+            if (loaded.sample_ok) |v| opts.fwd_cfg.sample_ok = v;
+        }
+        if (!opts.cli_set_no_always_on_error) {
+            if (loaded.always_on_error) |v| opts.fwd_cfg.always_on_error = v;
+        }
+        if (!opts.cli_set_scrub_secrets) {
+            if (loaded.scrub_secrets) |v| opts.fwd_cfg.scrub_secrets = v;
+        }
+        if (!opts.cli_set_max_mb) {
+            if (loaded.max_mb) |v| opts.max_mb = v;
+        }
+        if (!opts.cli_set_ttl) {
+            if (loaded.ttl_sec) |v| opts.ttl_sec = v;
+        }
+        file_cfg = loaded;
+    }
+
+    opts.fwd_cfg.extra_headers = opts.extra_headers_buf[0..opts.extra_headers_len];
+
+    // Restrict runtime data directory/file creation to owner-only (0700 / 0600)
+    _ = setUmask(0o077);
+
+    var stores = try Stores.open(allocator, io, opts.dir_path, opts.fwd_cfg);
+    stores.max_bytes = opts.max_mb *| 1024 *| 1024;
+    stores.ttl_sec = opts.ttl_sec;
+    defer stores.deinit();
+
+    if (file_cfg) |*fc| {
+        try fc.applyToForwarder(
+            allocator,
+            &stores.forwarder,
+            opts.fwd_cfg.sample_ok,
+            opts.fwd_cfg.always_on_error,
+            opts.fwd_cfg.scrub_secrets,
+        );
+    }
+    try configureScrubbing(allocator, &opts, if (file_cfg) |*fc| fc else null, &stores.forwarder);
     if (stores.forwarder.isEnabled()) {
         try stores.forwarder.start();
     }
@@ -344,15 +371,10 @@ fn cmdSidecar(
     g_shutdown.store(false, .release);
     installSignalHandlers();
 
-    // Strip OTELIER_* environment variables before spawning supervised agent child
-    var child_env: std.process.Environ.Map = .init(allocator);
+    var child_env = try buildSanitizedChildEnv(allocator, environ_map);
     defer child_env.deinit();
-    for (environ_map.keys(), environ_map.values()) |k, v| {
-        if (std.mem.startsWith(u8, k, "OTELIER_")) continue;
-        try child_env.put(k, v);
-    }
 
-    var supervisor = Supervisor.init(io, child_argv, &child_env);
+    var supervisor = Supervisor.init(io, opts.child_argv, &child_env);
     if (supervisor.isSupervised()) {
         const prev_umask = setUmask(0o022);
         defer _ = setUmask(prev_umask);
@@ -360,7 +382,7 @@ fn cmdSidecar(
     }
 
     // Keep proxy_cfg.host at 127.0.0.1 regardless of main listener --host
-    var policy_proxy = PolicyProxy.init(allocator, io, proxy_cfg, &stores.fleet, &g_shutdown);
+    var policy_proxy = PolicyProxy.init(allocator, io, opts.proxy_cfg, &stores.fleet, &g_shutdown);
     try policy_proxy.start();
 
     var watchdog: ?std.Thread = null;
@@ -375,27 +397,39 @@ fn cmdSidecar(
     }
 
     const http_cfg: HttpConfig = .{
-        .bind_host = host,
-        .auth_token = auth_token,
-        .cors_origin = cors_origin,
+        .bind_host = opts.host,
+        .auth_token = opts.auth_token,
+        .cors_origin = opts.cors_origin,
     };
 
-    const addr = try Io.net.IpAddress.parseIp4(host, port);
+    try serveHttpLoop(allocator, io, &stores, opts, http_cfg, out);
+    stores.flushAll(io);
+}
+
+fn serveHttpLoop(
+    allocator: Allocator,
+    io: Io,
+    stores: *Stores,
+    opts: SidecarOptions,
+    http_cfg: HttpConfig,
+    out: *Io.Writer,
+) !void {
+    const addr = try Io.net.IpAddress.parseIp4(opts.host, opts.port);
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
     try out.print("otelier sidecar listening on http://{s}:{d} (data: {s})\n", .{
-        host,
-        port,
-        dir_path,
+        opts.host,
+        opts.port,
+        opts.dir_path,
     });
-    if (!isLoopbackBindHost(host) and auth_token == null) {
+    if (!isLoopbackBindHost(opts.host) and opts.auth_token == null) {
         try out.print("  WARNING: bound to non-loopback address without --auth-token / OTELIER_AUTH_TOKEN\n", .{});
     }
     try out.print("  OTLP:    POST /v1/logs, /v1/traces, /v1/metrics\n", .{});
-    try out.print("  MCP:     POST http://{s}:{d}/mcp  (JSON-RPC 2.0)\n", .{ host, port });
-    if (max_mb > 0 or ttl_sec > 0) {
-        try out.print("  Retain:  max_mb={d} ttl={d}s\n", .{ max_mb, ttl_sec });
+    try out.print("  MCP:     POST http://{s}:{d}/mcp  (JSON-RPC 2.0)\n", .{ opts.host, opts.port });
+    if (opts.max_mb > 0 or opts.ttl_sec > 0) {
+        try out.print("  Retain:  max_mb={d} ttl={d}s\n", .{ opts.max_mb, opts.ttl_sec });
     }
     if (stores.forwarder.config.endpoint) |ep| {
         const tc = stores.forwarder.targetCount();
@@ -434,17 +468,15 @@ fn cmdSidecar(
             continue;
         }
         _ = active_conns.fetchAdd(1, .acq_rel);
-        setSocketTimeouts(stream.socket.handle, 30);
+        chttp.applySocketTimeouts(stream.socket.handle, 30);
 
-        const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, handleConn, .{ allocator, io, &stores, http_cfg, &active_conns, stream }) catch {
+        const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, handleConn, .{ allocator, io, stores, http_cfg, &active_conns, stream }) catch {
             _ = active_conns.fetchSub(1, .acq_rel);
             stream.close(io);
             continue;
         };
         t.detach();
     }
-
-    stores.flushAll(io);
 }
 
 fn handleConn(
@@ -470,14 +502,6 @@ fn handleConn(
         routeRequest(allocator, io, stores, http_cfg, &req) catch return;
         if (!req.head.keep_alive) return;
     }
-}
-
-fn getHeaderValue(req: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    }
-    return null;
 }
 
 fn isLoopbackBindHost(host: []const u8) bool {
@@ -512,7 +536,7 @@ pub fn constantTimeEql(a: []const u8, b: []const u8) bool {
 }
 
 fn isAuthorized(req: *const std.http.Server.Request, expected_token: []const u8) bool {
-    const auth = getHeaderValue(req, "authorization") orelse return false;
+    const auth = chttp.getHeaderValue(req, "authorization") orelse return false;
     const trimmed = std.mem.trim(u8, auth, " \t");
     if (trimmed.len < 7) return false;
     if (!std.ascii.eqlIgnoreCase(trimmed[0..7], "Bearer ")) return false;
@@ -528,7 +552,7 @@ fn routeRequest(
     req: *std.http.Server.Request,
 ) !void {
     if (isLoopbackBindHost(http_cfg.bind_host)) {
-        if (getHeaderValue(req, "host")) |h| {
+        if (chttp.getHeaderValue(req, "host")) |h| {
             if (!isValidLoopbackHostHeader(h)) {
                 try respondJson(req, .forbidden, "{\"error\":\"Invalid Host header\"}", http_cfg.cors_origin);
                 return;
@@ -570,31 +594,20 @@ fn routeRequest(
     }
 
     if (std.mem.eql(u8, path, "/mcp") and req.head.method == .POST) {
-        var buf: [8192]u8 = undefined;
-        const br = try req.readerExpectContinue(&buf);
-        const body = try br.allocRemaining(allocator, .limited(4 * 1024 * 1024));
-        defer allocator.free(body);
+        try handleMcpRequest(allocator, io, stores, http_cfg, req);
+        return;
+    }
 
-        stores.logs_mu.lockUncancelable(io);
-        defer stores.logs_mu.unlock(io);
-        stores.traces_mu.lockUncancelable(io);
-        defer stores.traces_mu.unlock(io);
-        stores.metrics_mu.lockUncancelable(io);
-        defer stores.metrics_mu.unlock(io);
-
-        const maybe_resp = try mcp_mod.handleJsonRpcLine(allocator, .{
-            .logs = &stores.logs,
-            .traces = &stores.traces,
-            .metrics = &stores.metrics,
-            .forwarder = &stores.forwarder,
-            .fleet = &stores.fleet,
-        }, std.mem.trim(u8, body, " \t\r\n"));
-        if (maybe_resp) |resp| {
-            defer allocator.free(resp);
-            try respondJson(req, .ok, resp, http_cfg.cors_origin);
-        } else {
-            try req.respond("", .{ .status = .accepted });
-        }
+    if (std.mem.eql(u8, path, "/v1/metrics") and req.head.method == .POST) {
+        try handleOtlpIngest(allocator, io, stores, http_cfg, req, .metrics);
+        return;
+    }
+    if (std.mem.eql(u8, path, "/v1/logs") and req.head.method == .POST) {
+        try handleOtlpIngest(allocator, io, stores, http_cfg, req, .logs);
+        return;
+    }
+    if (std.mem.eql(u8, path, "/v1/traces") and req.head.method == .POST) {
+        try handleOtlpIngest(allocator, io, stores, http_cfg, req, .traces);
         return;
     }
 
@@ -618,9 +631,7 @@ fn routeRequest(
         stores.traces_mu.lockUncancelable(io);
         defer stores.traces_mu.unlock(io);
         const body = buildCorrelateJson(allocator, stores, raw_query) catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
+            try respondError(req, .bad_request, "", err, http_cfg.cors_origin);
             return;
         };
         defer allocator.free(body);
@@ -650,156 +661,6 @@ fn routeRequest(
         return;
     }
 
-    if (std.mem.eql(u8, path, "/v1/metrics") and req.head.method == .POST) {
-        const raw_ct = req.head.content_type orelse "application/json";
-        const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        defer allocator.free(body);
-        const is_proto = ct_is_proto or (body.len > 0 and body[0] != '{' and body[0] != ' ');
-
-        const scrubbed_opt: ?[]u8 = if (stores.forwarder.config.scrub_secrets) blk: {
-            const res = if (is_proto)
-                scrub_mod.scrubProtobufAllocWithOptions(allocator, .metrics, body, stores.forwarder.config.scrub_options)
-            else
-                scrub_mod.scrubAllocWithOptions(allocator, body, stores.forwarder.config.scrub_options);
-            break :blk res catch |err| {
-                var eb: [128]u8 = undefined;
-                const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-                try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-                return;
-            };
-        } else null;
-        defer if (scrubbed_opt) |sb| allocator.free(sb);
-        const eff_body = scrubbed_opt orelse body;
-
-        const n = blk: {
-            stores.metrics_mu.lockUncancelable(io);
-            defer stores.metrics_mu.unlock(io);
-            break :blk (if (is_proto)
-                metrics_mod.otlp_proto.ingestOtlpMetricsProto(allocator, io, &stores.metrics, eff_body)
-            else
-                metrics_mod.otlp.ingestOtlpJson(allocator, io, &stores.metrics, eff_body));
-        } catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        const sampled_out = stores.forwarder.enqueuePreScrubbed(.metrics, if (is_proto) "application/x-protobuf" else "application/json", eff_body, false);
-        stores.fleet.recordIngest(.metrics, eff_body, is_proto, n, false, sampled_out);
-        var okb: [64]u8 = undefined;
-        const msg = std.fmt.bufPrint(&okb, "{{\"partialSuccess\":{{}},\"ingested\":{d}}}", .{n}) catch "{}";
-        try respondJson(req, .ok, msg, http_cfg.cors_origin);
-        return;
-    }
-
-    if (std.mem.eql(u8, path, "/v1/logs") and req.head.method == .POST) {
-        const raw_ct = req.head.content_type orelse "application/json";
-        const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        defer allocator.free(body);
-        const is_proto = ct_is_proto or (body.len > 0 and body[0] != '{' and body[0] != ' ');
-
-        const scrubbed_opt: ?[]u8 = if (stores.forwarder.config.scrub_secrets) blk: {
-            const res = if (is_proto)
-                scrub_mod.scrubProtobufAllocWithOptions(allocator, .logs, body, stores.forwarder.config.scrub_options)
-            else
-                scrub_mod.scrubAllocWithOptions(allocator, body, stores.forwarder.config.scrub_options);
-            break :blk res catch |err| {
-                var eb: [128]u8 = undefined;
-                const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"OTLP logs error: {s}\"}}", .{@errorName(err)}) catch "{}";
-                try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-                return;
-            };
-        } else null;
-        defer if (scrubbed_opt) |sb| allocator.free(sb);
-        const eff_body = scrubbed_opt orelse body;
-
-        const log_res = blk: {
-            stores.logs_mu.lockUncancelable(io);
-            defer stores.logs_mu.unlock(io);
-            if (is_proto) {
-                break :blk logs_mod.otlp_proto.ingestOtlpLogsProtoDetailed(allocator, io, &stores.logs, eff_body);
-            }
-            const c = logs_mod.server.ingestOtlpLogsBody(allocator, io, &stores.logs, eff_body, false) catch |err| break :blk err;
-            break :blk logs_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectLogError(eff_body) };
-        } catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"OTLP logs error: {s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        const count = log_res.count;
-        const has_err = log_res.has_error;
-        const sampled_out = stores.forwarder.enqueuePreScrubbed(.logs, if (is_proto) "application/x-protobuf" else "application/json", eff_body, has_err);
-        stores.fleet.recordIngest(.logs, eff_body, is_proto, count, has_err, sampled_out);
-        var okb: [64]u8 = undefined;
-        const msg = std.fmt.bufPrint(&okb, "{{\"partialSuccess\":{{}},\"ingested\":{d}}}", .{count}) catch "{}";
-        try respondJson(req, .ok, msg, http_cfg.cors_origin);
-        return;
-    }
-
-    if (std.mem.eql(u8, path, "/v1/traces") and req.head.method == .POST) {
-        const raw_ct = req.head.content_type orelse "application/json";
-        const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        defer allocator.free(body);
-        const is_proto = ct_is_proto or (body.len > 0 and body[0] != '{' and body[0] != ' ');
-
-        const scrubbed_opt: ?[]u8 = if (stores.forwarder.config.scrub_secrets) blk: {
-            const res = if (is_proto)
-                scrub_mod.scrubProtobufAllocWithOptions(allocator, .traces, body, stores.forwarder.config.scrub_options)
-            else
-                scrub_mod.scrubAllocWithOptions(allocator, body, stores.forwarder.config.scrub_options);
-            break :blk res catch |err| {
-                var eb: [128]u8 = undefined;
-                const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-                try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-                return;
-            };
-        } else null;
-        defer if (scrubbed_opt) |sb| allocator.free(sb);
-        const eff_body = scrubbed_opt orelse body;
-
-        const trace_res = blk: {
-            stores.traces_mu.lockUncancelable(io);
-            defer stores.traces_mu.unlock(io);
-            if (is_proto) {
-                break :blk traces_mod.otlp_proto.ingestOtlpProtoDetailed(allocator, &stores.traces, eff_body);
-            }
-            const c = traces_mod.otlp.ingestOtlpJson(allocator, &stores.traces, eff_body) catch |err| break :blk err;
-            break :blk traces_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectTraceError(eff_body) };
-        } catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        const count = trace_res.count;
-        const has_err = trace_res.has_error;
-        const sampled_out = stores.forwarder.enqueuePreScrubbed(.traces, if (is_proto) "application/x-protobuf" else "application/json", eff_body, has_err);
-        stores.fleet.recordIngest(.traces, eff_body, is_proto, count, has_err, sampled_out);
-        var okb: [64]u8 = undefined;
-        const msg = std.fmt.bufPrint(&okb, "{{\"partialSuccess\":{{}},\"ingestedSpans\":{d}}}", .{count}) catch "{}";
-        try respondJson(req, .ok, msg, http_cfg.cors_origin);
-        return;
-    }
-
     if (std.mem.eql(u8, path, "/api/metrics/names")) {
         const body = blk: {
             stores.metrics_mu.lockUncancelable(io);
@@ -823,31 +684,11 @@ fn routeRequest(
     }
 
     if (std.mem.eql(u8, path, "/api/metrics/query")) {
-        const q_raw = getParam(raw_query, "q") orelse "";
-        const q_dec = try logs_mod.server.percentDecodeAlloc(allocator, q_raw);
-        defer allocator.free(q_dec);
-        const start_ms = if (getParam(raw_query, "from")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.minInt(i64) else std.math.minInt(i64);
-        const end_ms = if (getParam(raw_query, "to")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.maxInt(i64) else std.math.maxInt(i64);
-
-        const body = blk: {
-            stores.metrics_mu.lockUncancelable(io);
-            defer stores.metrics_mu.unlock(io);
-            break :blk metrics_mod.otlp.buildQueryJson(allocator, &stores.metrics, q_dec, start_ms, end_ms);
-        } catch |err| {
-            var eb: [128]u8 = undefined;
-            const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
-            try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
-            return;
-        };
-        defer allocator.free(body);
-        try respondJson(req, .ok, body, http_cfg.cors_origin);
+        try handleMetricsQuery(allocator, io, stores, http_cfg, req, raw_query);
         return;
     }
 
-    if (std.mem.eql(u8, path, "/v1/traces") or
-        std.mem.eql(u8, path, "/api/search") or
-        std.mem.startsWith(u8, path, "/api/traces"))
-    {
+    if (std.mem.eql(u8, path, "/api/search") or std.mem.startsWith(u8, path, "/api/traces")) {
         stores.traces_mu.lockUncancelable(io);
         defer stores.traces_mu.unlock(io);
         try traces_mod.otlp.handleRequest(allocator, &stores.traces, req);
@@ -856,7 +697,178 @@ fn routeRequest(
 
     stores.logs_mu.lockUncancelable(io);
     defer stores.logs_mu.unlock(io);
-    try logs_mod.server.handleRequest(allocator, io, &stores.logs, req);
+    try logs_mod.server.handleRequest(allocator, &stores.logs, req);
+}
+
+fn handleMcpRequest(
+    allocator: Allocator,
+    io: Io,
+    stores: *Stores,
+    http_cfg: HttpConfig,
+    req: *std.http.Server.Request,
+) !void {
+    var buf: [8192]u8 = undefined;
+    const br = try req.readerExpectContinue(&buf);
+    const body = try br.allocRemaining(allocator, .limited(4 * 1024 * 1024));
+    defer allocator.free(body);
+
+    stores.logs_mu.lockUncancelable(io);
+    defer stores.logs_mu.unlock(io);
+    stores.traces_mu.lockUncancelable(io);
+    defer stores.traces_mu.unlock(io);
+    stores.metrics_mu.lockUncancelable(io);
+    defer stores.metrics_mu.unlock(io);
+
+    const maybe_resp = try mcp_mod.handleJsonRpcLine(allocator, .{
+        .logs = &stores.logs,
+        .traces = &stores.traces,
+        .metrics = &stores.metrics,
+        .forwarder = &stores.forwarder,
+        .fleet = &stores.fleet,
+    }, std.mem.trim(u8, body, " \t\r\n"));
+    if (maybe_resp) |resp| {
+        defer allocator.free(resp);
+        try respondJson(req, .ok, resp, http_cfg.cors_origin);
+    } else {
+        try req.respond("", .{ .status = .accepted });
+    }
+}
+
+fn handleOtlpIngest(
+    allocator: Allocator,
+    io: Io,
+    stores: *Stores,
+    http_cfg: HttpConfig,
+    req: *std.http.Server.Request,
+    signal: forwarder_mod.Signal,
+) !void {
+    const body = chttp.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
+        try respondError(req, .bad_request, "Decode error: ", err, http_cfg.cors_origin);
+        return;
+    };
+    defer allocator.free(body);
+
+    const is_proto = chttp.isProtoPayload(req.head.content_type, body);
+    const scrub_sig: scrub_mod.Signal = switch (signal) {
+        .logs => .logs,
+        .traces => .traces,
+        .metrics => .metrics,
+    };
+
+    const scrubbed_opt: ?[]u8 = if (stores.forwarder.config.scrub_secrets) blk: {
+        const res = if (is_proto)
+            scrub_mod.scrubProtobufAllocWithOptions(allocator, scrub_sig, body, stores.forwarder.config.scrub_options)
+        else
+            scrub_mod.scrubAllocWithOptions(allocator, body, stores.forwarder.config.scrub_options);
+        break :blk res catch |err| {
+            try respondError(req, .bad_request, "", err, http_cfg.cors_origin);
+            return;
+        };
+    } else null;
+    defer if (scrubbed_opt) |sb| allocator.free(sb);
+    const eff_body = scrubbed_opt orelse body;
+
+    var count: usize = 0;
+    var has_err = false;
+    switch (signal) {
+        .metrics => {
+            count = blk: {
+                stores.metrics_mu.lockUncancelable(io);
+                defer stores.metrics_mu.unlock(io);
+                break :blk if (is_proto)
+                    metrics_mod.otlp_proto.ingestOtlpMetricsProto(allocator, io, &stores.metrics, eff_body)
+                else
+                    metrics_mod.otlp.ingestOtlpJson(allocator, io, &stores.metrics, eff_body);
+            } catch |err| {
+                try respondError(req, .bad_request, "", err, http_cfg.cors_origin);
+                return;
+            };
+        },
+        .logs => {
+            const log_res = blk: {
+                stores.logs_mu.lockUncancelable(io);
+                defer stores.logs_mu.unlock(io);
+                if (is_proto) {
+                    break :blk logs_mod.otlp_proto.ingestOtlpLogsProtoDetailed(allocator, io, &stores.logs, eff_body);
+                }
+                const c = logs_mod.server.ingestOtlpLogsBody(allocator, io, &stores.logs, eff_body, false) catch |err| break :blk err;
+                break :blk logs_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectLogError(eff_body) };
+            } catch |err| {
+                try respondError(req, .bad_request, "OTLP logs error: ", err, http_cfg.cors_origin);
+                return;
+            };
+            count = log_res.count;
+            has_err = log_res.has_error;
+        },
+        .traces => {
+            const trace_res = blk: {
+                stores.traces_mu.lockUncancelable(io);
+                defer stores.traces_mu.unlock(io);
+                if (is_proto) {
+                    break :blk traces_mod.otlp_proto.ingestOtlpProtoDetailed(allocator, &stores.traces, eff_body);
+                }
+                const c = traces_mod.otlp.ingestOtlpJson(allocator, &stores.traces, eff_body) catch |err| break :blk err;
+                break :blk traces_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectTraceError(eff_body) };
+            } catch |err| {
+                try respondError(req, .bad_request, "", err, http_cfg.cors_origin);
+                return;
+            };
+            count = trace_res.count;
+            has_err = trace_res.has_error;
+        },
+    }
+
+    const ct = if (is_proto) "application/x-protobuf" else "application/json";
+    const fleet_kind: fleet_mod.SignalKind = switch (signal) {
+        .logs => .logs,
+        .traces => .traces,
+        .metrics => .metrics,
+    };
+    const sampled_out = stores.forwarder.enqueuePreScrubbed(signal, ct, eff_body, has_err);
+    stores.fleet.recordIngest(fleet_kind, eff_body, is_proto, count, has_err, sampled_out);
+
+    var okb: [64]u8 = undefined;
+    const field = if (signal == .traces) "ingestedSpans" else "ingested";
+    const msg = std.fmt.bufPrint(&okb, "{{\"partialSuccess\":{{}},\"{s}\":{d}}}", .{ field, count }) catch "{}";
+    try respondJson(req, .ok, msg, http_cfg.cors_origin);
+}
+
+fn handleMetricsQuery(
+    allocator: Allocator,
+    io: Io,
+    stores: *Stores,
+    http_cfg: HttpConfig,
+    req: *std.http.Server.Request,
+    raw_query: []const u8,
+) !void {
+    const q_raw = chttp.getQueryParam(raw_query, "q") orelse "";
+    const q_dec = try chttp.percentDecodeAlloc(allocator, q_raw);
+    defer allocator.free(q_dec);
+    const start_ms = if (chttp.getQueryParam(raw_query, "from")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.minInt(i64) else std.math.minInt(i64);
+    const end_ms = if (chttp.getQueryParam(raw_query, "to")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.maxInt(i64) else std.math.maxInt(i64);
+
+    const body = blk: {
+        stores.metrics_mu.lockUncancelable(io);
+        defer stores.metrics_mu.unlock(io);
+        break :blk metrics_mod.otlp.buildQueryJson(allocator, &stores.metrics, q_dec, start_ms, end_ms);
+    } catch |err| {
+        try respondError(req, .bad_request, "", err, http_cfg.cors_origin);
+        return;
+    };
+    defer allocator.free(body);
+    try respondJson(req, .ok, body, http_cfg.cors_origin);
+}
+
+fn respondError(
+    req: *std.http.Server.Request,
+    status: std.http.Status,
+    prefix: []const u8,
+    err: anyerror,
+    cors_origin: ?[]const u8,
+) !void {
+    var eb: [128]u8 = undefined;
+    const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}{s}\"}}", .{ prefix, @errorName(err) }) catch "{}";
+    try respondJson(req, status, msg, cors_origin);
 }
 
 fn buildSidecarStatusJson(allocator: Allocator, io: Io, stores: *Stores) ![]u8 {
@@ -901,7 +913,7 @@ fn buildSidecarStatusJson(allocator: Allocator, io: Io, stores: *Stores) ![]u8 {
         },
     ));
     if (stores.forwarder.config.endpoint) |ep| {
-        try logs_mod.server.appendJsonString(allocator, &out, ep);
+        try cjson.appendJsonString(allocator, &out, ep);
     } else {
         try out.appendSlice(allocator, "null");
     }
@@ -927,13 +939,13 @@ fn buildSidecarStatusJson(allocator: Allocator, io: Io, stores: *Stores) ![]u8 {
 }
 
 fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []const u8) ![]u8 {
-    const ts_sec = try std.fmt.parseInt(i64, getParam(raw_query, "ts") orelse return error.MissingTs, 10);
-    const win_sec = if (getParam(raw_query, "window")) |w| std.fmt.parseInt(i64, w, 10) catch 15 else 15;
-    const svc_raw = getParam(raw_query, "service");
+    const ts_sec = try std.fmt.parseInt(i64, chttp.getQueryParam(raw_query, "ts") orelse return error.MissingTs, 10);
+    const win_sec = if (chttp.getQueryParam(raw_query, "window")) |w| std.fmt.parseInt(i64, w, 10) catch 15 else 15;
+    const svc_raw = chttp.getQueryParam(raw_query, "service");
     var svc_decoded: ?[]u8 = null;
     defer if (svc_decoded) |sd| allocator.free(sd);
     if (svc_raw) |s| {
-        if (s.len > 0) svc_decoded = try logs_mod.server.percentDecodeAlloc(allocator, s);
+        if (s.len > 0) svc_decoded = try chttp.percentDecodeAlloc(allocator, s);
     }
     const svc: ?[]const u8 = svc_decoded;
 
@@ -983,9 +995,9 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
         try out.appendSlice(allocator, "{\"traceId\":\"");
         try out.appendSlice(allocator, &hex);
         try out.appendSlice(allocator, "\",\"rootService\":");
-        try logs_mod.server.appendJsonString(allocator, &out, h.root_service);
+        try cjson.appendJsonString(allocator, &out, h.root_service);
         try out.appendSlice(allocator, ",\"rootName\":");
-        try logs_mod.server.appendJsonString(allocator, &out, h.root_name);
+        try cjson.appendJsonString(allocator, &out, h.root_name);
         try out.appendSlice(allocator, try std.fmt.bufPrint(
             &nb,
             ",\"startNs\":{d},\"durationNs\":{d},\"spanCount\":{d},\"hasError\":{s}}}",
@@ -996,9 +1008,9 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
     for (logs.matches, 0..) |m, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{{\"ts\":{d},\"stream\":", .{m.ts}));
-        try logs_mod.server.appendJsonString(allocator, &out, m.stream);
+        try cjson.appendJsonString(allocator, &out, m.stream);
         try out.appendSlice(allocator, ",\"line\":");
-        try logs_mod.server.appendJsonString(allocator, &out, m.line);
+        try cjson.appendJsonString(allocator, &out, m.line);
         try out.append(allocator, '}');
     }
     try out.appendSlice(allocator, "]}");
@@ -1027,16 +1039,6 @@ fn respondJson(
             },
         });
     }
-}
-
-fn getParam(query: []const u8, name: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, query, '&');
-    while (it.next()) |pair| {
-        if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
-            if (std.mem.eql(u8, pair[0..eq], name)) return pair[eq + 1 ..];
-        }
-    }
-    return null;
 }
 
 fn cmdMcp(allocator: Allocator, io: Io, args: []const []const u8) !void {

@@ -2,6 +2,9 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const common = @import("common");
+const cjson = common.json;
+const chttp = common.http;
 const agent_mod = @import("agent.zig");
 const chunk_mod = @import("chunk.zig");
 const labels_mod = @import("labels.zig");
@@ -11,62 +14,8 @@ const store_mod = @import("store.zig");
 
 const Store = store_mod.Store;
 
-pub const ServeOptions = struct {
-    host: []const u8 = "127.0.0.1",
-    port: u16 = 8080,
-};
-
-pub fn serve(
-    allocator: Allocator,
-    io: Io,
-    store: *Store,
-    opts: ServeOptions,
-    out: *Io.Writer,
-) !void {
-    const addr = try Io.net.IpAddress.parseIp4(opts.host, opts.port);
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-
-    try out.print("logs server listening on http://{s}:{d}\n", .{ opts.host, opts.port });
-    try out.print("Press Ctrl+C to stop.\n", .{});
-    try out.flush();
-
-    while (true) {
-        const stream = listener.accept(io) catch |err| {
-            std.log.err("accept failed: {}", .{err});
-            continue;
-        };
-        handleConnection(allocator, io, store, stream);
-    }
-}
-
-fn handleConnection(
-    allocator: Allocator,
-    io: Io,
-    store: *Store,
-    stream: Io.net.Stream,
-) void {
-    defer stream.close(io);
-
-    var read_buf: [8192]u8 = undefined;
-    var write_buf: [8192]u8 = undefined;
-    var net_reader = stream.reader(io, &read_buf);
-    var net_writer = stream.writer(io, &write_buf);
-    var http_server: std.http.Server = .init(&net_reader.interface, &net_writer.interface);
-
-    while (true) {
-        var req = http_server.receiveHead() catch return;
-        handleRequest(allocator, io, store, &req) catch |err| {
-            std.log.err("request error: {}", .{err});
-            return;
-        };
-        if (!req.head.keep_alive) return;
-    }
-}
-
 pub fn handleRequest(
     allocator: Allocator,
-    io: Io,
     store: *Store,
     req: *std.http.Server.Request,
 ) !void {
@@ -146,98 +95,7 @@ pub fn handleRequest(
         return;
     }
 
-    if (std.mem.eql(u8, path, "/v1/logs") and req.head.method == .POST) {
-        const count = handleOtlpLogsPush(allocator, io, store, req) catch |err| {
-            var err_buf: [256]u8 = undefined;
-            const msg = std.fmt.bufPrint(
-                &err_buf,
-                "{{\"error\":\"OTLP logs error: {s}\"}}",
-                .{@errorName(err)},
-            ) catch "{\"error\":\"OTLP logs error\"}";
-            try respondJson(req, .bad_request, msg);
-            return;
-        };
-        var ok_buf: [64]u8 = undefined;
-        const ok_msg = std.fmt.bufPrint(&ok_buf, "{{\"partialSuccess\":{{}},\"ingested\":{d}}}", .{count}) catch "{}";
-        try respondJson(req, .ok, ok_msg);
-        return;
-    }
-
-    if (std.mem.eql(u8, path, "/api/flush") and req.head.method == .POST) {
-        try store.flush();
-        try respondJson(req, .ok, "{\"flushed\":true}");
-        return;
-    }
-
     try respondJson(req, .not_found, "{\"error\":\"Not found\"}");
-}
-
-pub fn getHeaderValue(req: *const std.http.Server.Request, name: []const u8) ?[]const u8 {
-    var it = req.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
-    }
-    return null;
-}
-
-pub fn decodeContentEncoding(
-    allocator: Allocator,
-    raw: []const u8,
-    content_encoding: ?[]const u8,
-) ![]u8 {
-    const ce = std.mem.trim(u8, content_encoding orelse "", " \t");
-    const is_gzip = std.ascii.eqlIgnoreCase(ce, "gzip") or
-        std.ascii.eqlIgnoreCase(ce, "x-gzip") or
-        (ce.len == 0 and raw.len >= 2 and raw[0] == 0x1f and raw[1] == 0x8b);
-    if (is_gzip) {
-        var fixed_r: std.Io.Reader = .fixed(raw);
-        var decomp: std.compress.flate.Decompress = .init(&fixed_r, .gzip, &.{});
-        return decomp.reader.allocRemaining(allocator, .limited(64 * 1024 * 1024));
-    }
-    if (std.ascii.eqlIgnoreCase(ce, "deflate")) {
-        var fixed_r: std.Io.Reader = .fixed(raw);
-        var decomp: std.compress.flate.Decompress = .init(&fixed_r, .zlib, &.{});
-        return decomp.reader.allocRemaining(allocator, .limited(64 * 1024 * 1024));
-    }
-    return allocator.dupe(u8, raw);
-}
-
-pub fn readRequestBodyDecoded(
-    allocator: Allocator,
-    req: *std.http.Server.Request,
-    max_bytes: usize,
-) ![]u8 {
-    // IMPORTANT: Inspect headers BEFORE readerExpectContinue() consumes/overwrites the head buffer.
-    var ce_buf: [32]u8 = undefined;
-    var ce_len: usize = 0;
-    if (getHeaderValue(req, "content-encoding")) |ce| {
-        const trimmed = std.mem.trim(u8, ce, " \t");
-        ce_len = @min(trimmed.len, ce_buf.len);
-        @memcpy(ce_buf[0..ce_len], trimmed[0..ce_len]);
-    }
-
-    var read_buf: [8192]u8 = undefined;
-    const body_reader = try req.readerExpectContinue(&read_buf);
-    const raw = try body_reader.allocRemaining(allocator, .limited(max_bytes));
-    const ce_slice = ce_buf[0..ce_len];
-    const has_gzip_magic = raw.len >= 2 and raw[0] == 0x1f and raw[1] == 0x8b;
-    if (ce_slice.len == 0 and !has_gzip_magic) return raw;
-    defer allocator.free(raw);
-    return decodeContentEncoding(allocator, raw, if (ce_slice.len > 0) ce_slice else null);
-}
-
-fn handleOtlpLogsPush(
-    allocator: Allocator,
-    io: Io,
-    store: *Store,
-    req: *std.http.Server.Request,
-) !usize {
-    const ct_is_proto = std.mem.indexOf(u8, req.head.content_type orelse "", "protobuf") != null;
-    const body = try readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024);
-    defer allocator.free(body);
-
-    const is_proto = ct_is_proto or (body.len > 0 and body[0] != '{' and body[0] != ' ');
-    return ingestOtlpLogsBody(allocator, io, store, body, is_proto);
 }
 
 pub fn ingestOtlpLogsBody(
@@ -265,11 +123,11 @@ pub fn ingestOtlpLogsBody(
     for (res_logs.items) |rl_val| {
         if (rl_val != .object) continue;
         const rl = rl_val.object;
-        const service_name = extractServiceName(rl);
+        const service_name = cjson.extractServiceName(rl);
 
-        for (jsonArr(rl, "scopeLogs") orelse continue) |sl_val| {
+        for (cjson.arr(rl, "scopeLogs") orelse continue) |sl_val| {
             if (sl_val != .object) continue;
-            for (jsonArr(sl_val.object, "logRecords") orelse continue) |rec_val| {
+            for (cjson.arr(sl_val.object, "logRecords") orelse continue) |rec_val| {
                 if (rec_val != .object) continue;
                 const rec = rec_val.object;
                 var ts: i64 = Io.Timestamp.now(io, .real).toSeconds();
@@ -283,24 +141,24 @@ pub fn ingestOtlpLogsBody(
                 }
 
                 line_buf.clearRetainingCapacity();
-                if (jsonStr(rec, "severityText")) |sv| {
+                if (cjson.str(rec, "severityText")) |sv| {
                     if (sv.len > 0) {
                         try line_buf.appendSlice(allocator, sv);
                         try line_buf.append(allocator, ' ');
                     }
                 }
-                if (jsonObj(rec, "body")) |bo| {
-                    if (jsonStr(bo, "stringValue")) |sv| try line_buf.appendSlice(allocator, sv);
-                } else if (jsonStr(rec, "body")) |bs| {
+                if (cjson.obj(rec, "body")) |bo| {
+                    if (cjson.str(bo, "stringValue")) |sv| try line_buf.appendSlice(allocator, sv);
+                } else if (cjson.str(rec, "body")) |bs| {
                     try line_buf.appendSlice(allocator, bs);
                 }
-                if (jsonStr(rec, "traceId")) |tid| {
+                if (cjson.str(rec, "traceId")) |tid| {
                     if (tid.len > 0) {
                         try line_buf.appendSlice(allocator, " trace_id=");
                         try line_buf.appendSlice(allocator, tid);
                     }
                 }
-                if (jsonStr(rec, "spanId")) |sid| {
+                if (cjson.str(rec, "spanId")) |sid| {
                     if (sid.len > 0) {
                         try line_buf.appendSlice(allocator, " span_id=");
                         try line_buf.appendSlice(allocator, sid);
@@ -320,45 +178,17 @@ pub fn ingestOtlpLogsBody(
     return ingested;
 }
 
-fn jsonObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
-    const v = obj.get(key) orelse return null;
-    return if (v == .object) v.object else null;
-}
-
-fn jsonArr(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
-    const v = obj.get(key) orelse return null;
-    return if (v == .array) v.array.items else null;
-}
-
-fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
-    const v = obj.get(key) orelse return null;
-    return if (v == .string) v.string else null;
-}
-
-fn extractServiceName(parent: std.json.ObjectMap) []const u8 {
-    const res = jsonObj(parent, "resource") orelse return "unknown";
-    const attrs = jsonArr(res, "attributes") orelse return "unknown";
-    for (attrs) |item| {
-        if (item != .object) continue;
-        const key = jsonStr(item.object, "key") orelse continue;
-        if (!std.mem.eql(u8, key, "service.name")) continue;
-        const val = jsonObj(item.object, "value") orelse continue;
-        if (jsonStr(val, "stringValue")) |sv| return sv;
-    }
-    return "unknown";
-}
-
 fn buildSummarizeJson(allocator: Allocator, store: *const Store, raw_query: []const u8) ![]u8 {
-    const q_raw = getQueryParam(raw_query, "q") orelse "{}";
-    const q_decoded = try percentDecodeAlloc(allocator, q_raw);
+    const q_raw = chttp.getQueryParam(raw_query, "q") orelse "{}";
+    const q_decoded = try chttp.percentDecodeAlloc(allocator, q_raw);
     defer allocator.free(q_decoded);
 
     var from_ts: i64 = std.math.minInt(i64);
     var to_ts: i64 = std.math.maxInt(i64);
-    if (getQueryParam(raw_query, "from")) |s| {
+    if (chttp.getQueryParam(raw_query, "from")) |s| {
         if (s.len > 0) from_ts = try std.fmt.parseInt(i64, s, 10);
     }
-    if (getQueryParam(raw_query, "to")) |s| {
+    if (chttp.getQueryParam(raw_query, "to")) |s| {
         if (s.len > 0) to_ts = try std.fmt.parseInt(i64, s, 10);
     }
 
@@ -377,11 +207,11 @@ fn buildSummarizeJson(allocator: Allocator, store: *const Store, raw_query: []co
     for (res.templates, 0..) |t, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"template\":");
-        try appendJsonString(allocator, &buf, t.template);
+        try cjson.appendJsonString(allocator, &buf, t.template);
         try buf.appendSlice(allocator, try std.fmt.bufPrint(&nb, ",\"count\":{d},\"exemplar\":", .{t.count}));
-        try appendJsonString(allocator, &buf, t.exemplar);
+        try cjson.appendJsonString(allocator, &buf, t.exemplar);
         try buf.appendSlice(allocator, try std.fmt.bufPrint(&nb, ",\"exemplar_ts\":{d},\"exemplar_stream\":", .{t.exemplar_ts}));
-        try appendJsonString(allocator, &buf, t.exemplar_stream);
+        try cjson.appendJsonString(allocator, &buf, t.exemplar_stream);
         try buf.append(allocator, '}');
     }
     try buf.appendSlice(allocator, "]}");
@@ -389,14 +219,14 @@ fn buildSummarizeJson(allocator: Allocator, store: *const Store, raw_query: []co
 }
 
 fn buildDiffJson(allocator: Allocator, store: *const Store, raw_query: []const u8) ![]u8 {
-    const q_raw = getQueryParam(raw_query, "q") orelse "{}";
-    const q_decoded = try percentDecodeAlloc(allocator, q_raw);
+    const q_raw = chttp.getQueryParam(raw_query, "q") orelse "{}";
+    const q_decoded = try chttp.percentDecodeAlloc(allocator, q_raw);
     defer allocator.free(q_decoded);
 
-    const bf = try std.fmt.parseInt(i64, getQueryParam(raw_query, "base_from") orelse return error.MissingParam, 10);
-    const bt = try std.fmt.parseInt(i64, getQueryParam(raw_query, "base_to") orelse return error.MissingParam, 10);
-    const tf = try std.fmt.parseInt(i64, getQueryParam(raw_query, "target_from") orelse return error.MissingParam, 10);
-    const tt = try std.fmt.parseInt(i64, getQueryParam(raw_query, "target_to") orelse return error.MissingParam, 10);
+    const bf = try std.fmt.parseInt(i64, chttp.getQueryParam(raw_query, "base_from") orelse return error.MissingParam, 10);
+    const bt = try std.fmt.parseInt(i64, chttp.getQueryParam(raw_query, "base_to") orelse return error.MissingParam, 10);
+    const tf = try std.fmt.parseInt(i64, chttp.getQueryParam(raw_query, "target_from") orelse return error.MissingParam, 10);
+    const tt = try std.fmt.parseInt(i64, chttp.getQueryParam(raw_query, "target_to") orelse return error.MissingParam, 10);
 
     var res = try agent_mod.diff(allocator, store, q_decoded, bf, bt, tf, tt);
     defer res.deinit(allocator);
@@ -413,15 +243,15 @@ fn buildDiffJson(allocator: Allocator, store: *const Store, raw_query: []const u
     for (res.changes, 0..) |c, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"kind\":");
-        try appendJsonString(allocator, &buf, @tagName(c.kind));
+        try cjson.appendJsonString(allocator, &buf, @tagName(c.kind));
         try buf.appendSlice(allocator, ",\"template\":");
-        try appendJsonString(allocator, &buf, c.template);
+        try cjson.appendJsonString(allocator, &buf, c.template);
         try buf.appendSlice(allocator, try std.fmt.bufPrint(
             &nb,
             ",\"base_count\":{d},\"target_count\":{d},\"exemplar\":",
             .{ c.base_count, c.target_count },
         ));
-        try appendJsonString(allocator, &buf, c.exemplar);
+        try cjson.appendJsonString(allocator, &buf, c.exemplar);
         try buf.append(allocator, '}');
     }
     try buf.appendSlice(allocator, "]}");
@@ -485,7 +315,7 @@ fn buildStatsJson(allocator: Allocator, store: *const Store) ![]u8 {
     try buf.appendSlice(allocator, "\"streams\":[");
     for (store.streams.items, 0..) |s, i| {
         if (i > 0) try buf.append(allocator, ',');
-        try appendJsonString(allocator, &buf, s.canonical);
+        try cjson.appendJsonString(allocator, &buf, s.canonical);
     }
     try buf.appendSlice(allocator, "],\"labels\":{");
 
@@ -494,11 +324,11 @@ fn buildStatsJson(allocator: Allocator, store: *const Store) ![]u8 {
     while (lit.next()) |entry| {
         if (!first_key) try buf.append(allocator, ',');
         first_key = false;
-        try appendJsonString(allocator, &buf, entry.key_ptr.*);
+        try cjson.appendJsonString(allocator, &buf, entry.key_ptr.*);
         try buf.appendSlice(allocator, ":[");
         for (entry.value_ptr.items, 0..) |v, j| {
             if (j > 0) try buf.append(allocator, ',');
-            try appendJsonString(allocator, &buf, v);
+            try cjson.appendJsonString(allocator, &buf, v);
         }
         try buf.append(allocator, ']');
     }
@@ -508,12 +338,12 @@ fn buildStatsJson(allocator: Allocator, store: *const Store) ![]u8 {
 }
 
 fn buildQueryJson(allocator: Allocator, store: *const Store, raw_query: []const u8) ![]u8 {
-    const q_raw = getQueryParam(raw_query, "q") orelse "{}";
-    const q_decoded = try percentDecodeAlloc(allocator, q_raw);
+    const q_raw = chttp.getQueryParam(raw_query, "q") orelse "{}";
+    const q_decoded = try chttp.percentDecodeAlloc(allocator, q_raw);
     defer allocator.free(q_decoded);
 
     var dialect: query_mod.Dialect = .auto;
-    if (getQueryParam(raw_query, "lang")) |l| {
+    if (chttp.getQueryParam(raw_query, "lang")) |l| {
         if (std.mem.eql(u8, l, "logql")) {
             dialect = .logql;
         } else if (std.mem.eql(u8, l, "logsql")) {
@@ -522,13 +352,13 @@ fn buildQueryJson(allocator: Allocator, store: *const Store, raw_query: []const 
     }
 
     var opts: query_mod.QueryOptions = .{ .limit = 200 };
-    if (getQueryParam(raw_query, "from")) |s| {
+    if (chttp.getQueryParam(raw_query, "from")) |s| {
         if (s.len > 0) opts.start_ts = try std.fmt.parseInt(i64, s, 10);
     }
-    if (getQueryParam(raw_query, "to")) |s| {
+    if (chttp.getQueryParam(raw_query, "to")) |s| {
         if (s.len > 0) opts.end_ts = try std.fmt.parseInt(i64, s, 10);
     }
-    if (getQueryParam(raw_query, "limit")) |s| {
+    if (chttp.getQueryParam(raw_query, "limit")) |s| {
         if (s.len > 0) opts.limit = try std.fmt.parseInt(usize, s, 10);
     }
 
@@ -546,16 +376,16 @@ fn buildQueryJson(allocator: Allocator, store: *const Store, raw_query: []const 
     for (res.matches, 0..) |m, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, "{{\"ts\":{d},\"stream\":", .{m.ts}));
-        try appendJsonString(allocator, &buf, m.stream);
+        try cjson.appendJsonString(allocator, &buf, m.stream);
         try buf.appendSlice(allocator, ",\"line\":");
-        try appendJsonString(allocator, &buf, m.line);
+        try cjson.appendJsonString(allocator, &buf, m.line);
         try buf.append(allocator, '}');
     }
     try buf.appendSlice(allocator, "],\"buckets\":[");
     for (res.buckets, 0..) |b, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"key\":");
-        try appendJsonString(allocator, &buf, b.key);
+        try cjson.appendJsonString(allocator, &buf, b.key);
         try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, ",\"count\":{d}}}", .{b.count}));
     }
     try buf.appendSlice(allocator, "],\"stats\":{");
@@ -584,8 +414,8 @@ fn buildQueryJson(allocator: Allocator, store: *const Store, raw_query: []const 
 }
 
 fn buildTemplatesJson(allocator: Allocator, store: *const Store, raw_query: []const u8) ![]u8 {
-    const q_raw = getQueryParam(raw_query, "q") orelse "{}";
-    const q_decoded = try percentDecodeAlloc(allocator, q_raw);
+    const q_raw = chttp.getQueryParam(raw_query, "q") orelse "{}";
+    const q_decoded = try chttp.percentDecodeAlloc(allocator, q_raw);
     defer allocator.free(q_decoded);
 
     var q = try query_mod.parseWithDialect(allocator, q_decoded, .auto);
@@ -648,129 +478,10 @@ fn buildTemplatesJson(allocator: Allocator, store: *const Store, raw_query: []co
     for (rows.items, 0..) |r, i| {
         if (i > 0) try buf.append(allocator, ',');
         try buf.appendSlice(allocator, "{\"text\":");
-        try appendJsonString(allocator, &buf, r.text);
+        try cjson.appendJsonString(allocator, &buf, r.text);
         try buf.appendSlice(allocator, try std.fmt.bufPrint(&num_buf, ",\"count\":{d}}}", .{r.count}));
     }
     try buf.appendSlice(allocator, "]}");
 
     return buf.toOwnedSlice(allocator);
-}
-
-fn getQueryParam(query: []const u8, name: []const u8) ?[]const u8 {
-    var it = std.mem.splitScalar(u8, query, '&');
-    while (it.next()) |pair| {
-        if (pair.len == 0) continue;
-        if (std.mem.indexOfScalar(u8, pair, '=')) |eq| {
-            if (std.mem.eql(u8, pair[0..eq], name)) return pair[eq + 1 ..];
-        }
-    }
-    return null;
-}
-
-pub fn percentDecodeAlloc(allocator: Allocator, input: []const u8) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-
-    var i: usize = 0;
-    while (i < input.len) {
-        if (input[i] == '+') {
-            try out.append(allocator, ' ');
-            i += 1;
-        } else if (input[i] == '%' and i + 2 < input.len) {
-            const hi = hexVal(input[i + 1]) orelse return error.InvalidPercentEncoding;
-            const lo = hexVal(input[i + 2]) orelse return error.InvalidPercentEncoding;
-            try out.append(allocator, (hi << 4) | lo);
-            i += 3;
-        } else {
-            try out.append(allocator, input[i]);
-            i += 1;
-        }
-    }
-    return out.toOwnedSlice(allocator);
-}
-
-fn hexVal(c: u8) ?u8 {
-    if (c >= '0' and c <= '9') return c - '0';
-    if (c >= 'a' and c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' and c <= 'F') return c - 'A' + 10;
-    return null;
-}
-
-pub fn appendJsonString(
-    allocator: Allocator,
-    buf: *std.ArrayList(u8),
-    s: []const u8,
-) !void {
-    try buf.append(allocator, '"');
-    for (s) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            else => {
-                if (c < 0x20) {
-                    var esc: [6]u8 = undefined;
-                    const formatted = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
-                    try buf.appendSlice(allocator, formatted);
-                } else {
-                    try buf.append(allocator, c);
-                }
-            },
-        }
-    }
-    try buf.append(allocator, '"');
-}
-
-test "percentDecodeAlloc and appendJsonString" {
-    const alloc = std.testing.allocator;
-    const decoded = try percentDecodeAlloc(alloc, "%7Bapp%3D%22api%22%7D+%7C%3D+%22500%22");
-    defer alloc.free(decoded);
-    try std.testing.expectEqualStrings("{app=\"api\"} |= \"500\"", decoded);
-
-    var buf: std.ArrayList(u8) = .empty;
-    defer buf.deinit(alloc);
-    try appendJsonString(alloc, &buf, "a\"b\\c\nd");
-    try std.testing.expectEqualStrings("\"a\\\"b\\\\c\\nd\"", buf.items);
-}
-
-test "decodeContentEncoding supports gzip, deflate, and plain payloads" {
-    const alloc = std.testing.allocator;
-    const payload = "{\"resourceLogs\":[{\"scopeLogs\":[]}]}";
-
-    // Plain passthrough
-    const plain = try decodeContentEncoding(alloc, payload, null);
-    defer alloc.free(plain);
-    try std.testing.expectEqualStrings(payload, plain);
-
-    // Gzip compress + decode (explicit header & magic sniff)
-    var win_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var gz_out: std.Io.Writer.Allocating = .init(alloc);
-    defer gz_out.deinit();
-    try gz_out.ensureUnusedCapacity(64);
-    var gz_comp = try std.compress.flate.Compress.init(&gz_out.writer, &win_buf, .gzip, .fastest);
-    try gz_comp.writer.writeAll(payload);
-    try gz_comp.finish();
-    const gz_bytes = gz_out.written();
-
-    const dec_gz = try decodeContentEncoding(alloc, gz_bytes, "gzip");
-    defer alloc.free(dec_gz);
-    try std.testing.expectEqualStrings(payload, dec_gz);
-
-    const dec_sniff = try decodeContentEncoding(alloc, gz_bytes, null);
-    defer alloc.free(dec_sniff);
-    try std.testing.expectEqualStrings(payload, dec_sniff);
-
-    // Deflate (zlib) compress + decode
-    var zl_out: std.Io.Writer.Allocating = .init(alloc);
-    defer zl_out.deinit();
-    try zl_out.ensureUnusedCapacity(64);
-    var zl_comp = try std.compress.flate.Compress.init(&zl_out.writer, &win_buf, .zlib, .fastest);
-    try zl_comp.writer.writeAll(payload);
-    try zl_comp.finish();
-
-    const dec_zl = try decodeContentEncoding(alloc, zl_out.written(), "deflate");
-    defer alloc.free(dec_zl);
-    try std.testing.expectEqualStrings(payload, dec_zl);
 }

@@ -2,6 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
+const common = @import("common");
 const fleet_mod = @import("fleet.zig");
 const FleetTracker = fleet_mod.FleetTracker;
 
@@ -91,7 +92,7 @@ pub const PolicyProxy = struct {
                 continue;
             }
             _ = self.active_conns.fetchAdd(1, .acq_rel);
-            setSocketTimeouts(stream.socket.handle, 30);
+            common.http.applySocketTimeouts(stream.socket.handle, 30);
 
             const t = std.Thread.spawn(.{ .stack_size = 512 * 1024 }, handleConn, .{ self, stream }) catch {
                 _ = self.active_conns.fetchSub(1, .acq_rel);
@@ -262,13 +263,6 @@ pub fn isSafeTarget(target: []const u8) bool {
         if (c == '\r' or c == '\n' or c == 0) return false;
     }
     return true;
-}
-
-fn setSocketTimeouts(fd: std.posix.socket_t, seconds: i64) void {
-    const tv: std.posix.timeval = .{ .sec = @intCast(seconds), .usec = 0 };
-    const bytes = std.mem.asBytes(&tv);
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, bytes) catch {};
-    std.posix.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, bytes) catch {};
 }
 
 fn respondJson(req: *std.http.Server.Request, status: std.http.Status, body: []const u8) !void {
