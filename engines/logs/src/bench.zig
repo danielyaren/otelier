@@ -14,7 +14,7 @@ pub const BenchOptions = struct {
     count: usize = 100_000,
     iters: usize = 15,
     chunk_size: usize = 256,
-    dir_path: []const u8 = ".zig-cache/logz_bench_data",
+    dir_path: []const u8 = ".zig-cache/logs_bench_data",
 };
 
 const Sample = struct {
@@ -42,7 +42,7 @@ const stream_specs = [_]StreamSpec{
 
 pub fn run(allocator: Allocator, io: Io, opts: BenchOptions, out: *Io.Writer) !void {
     try out.print(
-        \\logz Benchmark Suite
+        \\logs Benchmark Suite
         \\  Logs:       {d}
         \\  Streams:    {d}
         \\  Chunk size: {d} entries

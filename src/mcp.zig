@@ -2,9 +2,9 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const logz = @import("logz");
-const metricz = @import("metricz");
-const tracez = @import("tracez");
+const logs_mod = @import("logs");
+const metrics_mod = @import("metrics");
+const traces_mod = @import("traces");
 const fleet_mod = @import("fleet.zig");
 const forwarder_mod = @import("forwarder.zig");
 
@@ -12,23 +12,23 @@ const FleetTracker = fleet_mod.FleetTracker;
 const Forwarder = forwarder_mod.Forwarder;
 
 pub const Context = struct {
-    logs: *const logz.store.Store,
-    traces: *const tracez.store.Store,
-    metrics: *metricz.store.Store,
+    logs: *const logs_mod.store.Store,
+    traces: *const traces_mod.store.Store,
+    metrics: *metrics_mod.store.Store,
     forwarder: ?*Forwarder = null,
     fleet: ?*FleetTracker = null,
 };
 
 const tools_list_json =
     \\{"tools":[
-    \\{"name":"logz_summarize","description":"Return a token-efficient Drain template digest with counts, severity totals, and 1 exemplar per log pattern.","inputSchema":{"type":"object","properties":{"selector":{"type":"string","default":"{}"},"from":{"type":"integer"},"to":{"type":"integer"}}}},
-    \\{"name":"logz_diff","description":"Compare log patterns between a baseline window and a target window to surface NEW, SPIKE, DROP, and GONE patterns.","inputSchema":{"type":"object","required":["base_from","base_to","target_from","target_to"],"properties":{"selector":{"type":"string","default":"{}"},"base_from":{"type":"integer"},"base_to":{"type":"integer"},"target_from":{"type":"integer"},"target_to":{"type":"integer"}}}},
-    \\{"name":"logz_query","description":"Query logs using LogQL ({app=\"api\"} |= \"500\") or LogsQL (app:api ERROR | stats by (host) count()).","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"lang":{"type":"string","enum":["auto","logql","logsql"],"default":"auto"},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer","default":50}}}},
-    \\{"name":"logz_context","description":"Fetch surrounding log lines within ±window_sec of a timestamp for a stream selector.","inputSchema":{"type":"object","required":["selector","ts"],"properties":{"selector":{"type":"string"},"ts":{"type":"integer"},"window_sec":{"type":"integer","default":10},"limit":{"type":"integer","default":30}}}},
-    \\{"name":"tracez_search","description":"Search OpenTelemetry traces using TraceQL-lite, e.g. '{ service=\"payments\" && status=error && duration>100ms }'.","inputSchema":{"type":"object","properties":{"query":{"type":"string","default":"{}"},"limit":{"type":"integer","default":20}}}},
-    \\{"name":"tracez_get","description":"Fetch a full trace span tree by 32-char hex trace_id along with correlated logz entries.","inputSchema":{"type":"object","required":["trace_id"],"properties":{"trace_id":{"type":"string"}}}},
-    \\{"name":"metricz_names","description":"List all available metric names and metric store statistics.","inputSchema":{"type":"object","properties":{}}},
-    \\{"name":"metricz_query","description":"Query metrics using PromQL-lite (e.g. 'rate(http_requests_total[1m])', 'avg by (service) (http_request_duration_ms)').","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"from_ms":{"type":"integer"},"to_ms":{"type":"integer"}}}},
+    \\{"name":"logs_summarize","description":"Return a token-efficient Drain template digest with counts, severity totals, and 1 exemplar per log pattern.","inputSchema":{"type":"object","properties":{"selector":{"type":"string","default":"{}"},"from":{"type":"integer"},"to":{"type":"integer"}}}},
+    \\{"name":"logs_diff","description":"Compare log patterns between a baseline window and a target window to surface NEW, SPIKE, DROP, and GONE patterns.","inputSchema":{"type":"object","required":["base_from","base_to","target_from","target_to"],"properties":{"selector":{"type":"string","default":"{}"},"base_from":{"type":"integer"},"base_to":{"type":"integer"},"target_from":{"type":"integer"},"target_to":{"type":"integer"}}}},
+    \\{"name":"logs_query","description":"Query logs using LogQL ({app=\"api\"} |= \"500\") or LogsQL (app:api ERROR | stats by (host) count()).","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"lang":{"type":"string","enum":["auto","logql","logsql"],"default":"auto"},"from":{"type":"integer"},"to":{"type":"integer"},"limit":{"type":"integer","default":50}}}},
+    \\{"name":"logs_context","description":"Fetch surrounding log lines within ±window_sec of a timestamp for a stream selector.","inputSchema":{"type":"object","required":["selector","ts"],"properties":{"selector":{"type":"string"},"ts":{"type":"integer"},"window_sec":{"type":"integer","default":10},"limit":{"type":"integer","default":30}}}},
+    \\{"name":"traces_search","description":"Search OpenTelemetry traces using TraceQL-lite, e.g. '{ service=\"payments\" && status=error && duration>100ms }'.","inputSchema":{"type":"object","properties":{"query":{"type":"string","default":"{}"},"limit":{"type":"integer","default":20}}}},
+    \\{"name":"traces_get","description":"Fetch a full trace span tree by 32-char hex trace_id along with correlated logs entries.","inputSchema":{"type":"object","required":["trace_id"],"properties":{"trace_id":{"type":"string"}}}},
+    \\{"name":"metrics_names","description":"List all available metric names and metric store statistics.","inputSchema":{"type":"object","properties":{}}},
+    \\{"name":"metrics_query","description":"Query metrics using PromQL-lite (e.g. 'rate(http_requests_total[1m])', 'avg by (service) (http_request_duration_ms)').","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"from_ms":{"type":"integer"},"to_ms":{"type":"integer"}}}},
     \\{"name":"otelier_correlate","description":"Correlate traces and logs around a unix timestamp (ts ± window_sec), optionally filtered by service.","inputSchema":{"type":"object","required":["ts"],"properties":{"ts":{"type":"integer"},"window_sec":{"type":"integer","default":15},"service":{"type":"string"}}}},
     \\{"name":"otelier_sidecar_status","description":"Return live 3-pillar store stats and edge OTLP forwarder/sampling telemetry.","inputSchema":{"type":"object","properties":{}}},
     \\{"name":"otelier_fleet_anomalies","description":"List stuck, looping, or degraded AI agents detected across the fleet along with their last_trace_id.","inputSchema":{"type":"object","properties":{}}}
@@ -129,9 +129,9 @@ pub fn handleJsonRpcLine(allocator: Allocator, ctx: Context, line: []const u8) !
         if (name_val != .string) return try errorResp(allocator, id_buf.items, -32602, "Invalid tool name");
         const tool_name = name_val.string;
 
-        // Delegate logz_* and tracez_* tools to logz.mcp
-        if (std.mem.startsWith(u8, tool_name, "logz_") or std.mem.startsWith(u8, tool_name, "tracez_")) {
-            return try logz.mcp.handleJsonRpcLine(allocator, ctx.logs, ctx.traces, line);
+        // Delegate logs_* and traces_* tools to logs_mod.mcp
+        if (std.mem.startsWith(u8, tool_name, "logs_") or std.mem.startsWith(u8, tool_name, "traces_")) {
+            return try logs_mod.mcp.handleJsonRpcLine(allocator, ctx.logs, ctx.traces, line);
         }
 
         const args: std.json.ObjectMap = if (params.get("arguments")) |a| (if (a == .object) a.object else .empty) else .empty;
@@ -157,7 +157,7 @@ fn dispatchOtelierTool(
     errdefer out.deinit(allocator);
     var tmp: [256]u8 = undefined;
 
-    if (std.mem.eql(u8, name, "metricz_names")) {
+    if (std.mem.eql(u8, name, "metrics_names")) {
         const names = try ctx.metrics.metricNames(allocator);
         defer {
             for (names) |n| allocator.free(n);
@@ -177,7 +177,7 @@ fn dispatchOtelierTool(
         return out.toOwnedSlice(allocator);
     }
 
-    if (std.mem.eql(u8, name, "metricz_query")) {
+    if (std.mem.eql(u8, name, "metrics_query")) {
         const qstr = getStrArg(args, "query") orelse return error.MissingQuery;
         const from_ms = getIntArg(args, "from_ms") orelse std.math.minInt(i64);
         const to_ms = getIntArg(args, "to_ms") orelse std.math.maxInt(i64);
@@ -249,19 +249,19 @@ fn dispatchOtelierTool(
             allocator.free(traces);
         }
 
-        var matchers_buf: [1]logz.query.LabelMatcher = undefined;
-        const matchers: []logz.query.LabelMatcher = if (svc) |s| blk: {
+        var matchers_buf: [1]logs_mod.query.LabelMatcher = undefined;
+        const matchers: []logs_mod.query.LabelMatcher = if (svc) |s| blk: {
             if (s.len > 0) {
                 matchers_buf[0] = .{ .key = "app", .value = s, .op = .eq };
                 break :blk matchers_buf[0..1];
             }
             break :blk &.{};
         } else &.{};
-        const lq: logz.query.Query = .{
+        const lq: logs_mod.query.Query = .{
             .label_matchers = matchers,
             .line_filters = &.{},
         };
-        var logs = try logz.query.execute(allocator, ctx.logs, lq, .{
+        var logs = try logs_mod.query.execute(allocator, ctx.logs, lq, .{
             .start_ts = start_s,
             .end_ts = end_s,
             .limit = 30,
@@ -276,7 +276,7 @@ fn dispatchOtelierTool(
         if (traces.len > 0) {
             try out.appendSlice(allocator, "\nTraces:\n");
             for (traces) |h| {
-                const hex = tracez.span.formatHex(16, h.trace_id);
+                const hex = traces_mod.span.formatHex(16, h.trace_id);
                 const status = if (h.has_error) "ERR" else "OK ";
                 try out.appendSlice(allocator, "  [");
                 try out.appendSlice(allocator, status);
@@ -378,7 +378,7 @@ fn writeIdJson(allocator: Allocator, out: *std.ArrayList(u8), v: std.json.Value)
     var nb: [32]u8 = undefined;
     switch (v) {
         .integer => |n| try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d}", .{n})),
-        .string => |s| try logz.server.appendJsonString(allocator, out, s),
+        .string => |s| try logs_mod.server.appendJsonString(allocator, out, s),
         else => try out.appendSlice(allocator, "null"),
     }
 }
@@ -389,7 +389,7 @@ fn wrapToolResult(allocator: Allocator, id_json: []const u8, text: []const u8, i
     try out.appendSlice(allocator, "{\"jsonrpc\":\"2.0\",\"id\":");
     try out.appendSlice(allocator, id_json);
     try out.appendSlice(allocator, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":");
-    try logz.server.appendJsonString(allocator, &out, text);
+    try logs_mod.server.appendJsonString(allocator, &out, text);
     try out.appendSlice(allocator, "}]");
     if (is_error) try out.appendSlice(allocator, ",\"isError\":true");
     try out.appendSlice(allocator, "}}");

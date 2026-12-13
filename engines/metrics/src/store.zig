@@ -703,11 +703,11 @@ fn readSlice(bytes: []const u8, pos: *usize, len: usize) ![]const u8 {
     return s;
 }
 
-test "metricz Store ingest, persist, and PromQL-lite rate + sum" {
+test "metrics Store ingest, persist, and PromQL-lite rate + sum" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const test_dir = ".zig-cache/test_metricz_store";
+    const test_dir = ".zig-cache/test_metrics_store";
     Io.Dir.cwd().deleteTree(io, test_dir) catch {};
     defer Io.Dir.cwd().deleteTree(io, test_dir) catch {};
 

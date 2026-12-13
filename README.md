@@ -106,14 +106,14 @@ Available via `POST /mcp` and `otelier mcp`:
 
 | Tool | Description |
 | :--- | :--- |
-| `logz_summarize` | Grouped log pattern summary with counts, severities, and an exemplar per pattern. |
-| `logz_diff` | Compare log patterns between baseline and target windows (`NEW`, `SPIKE`, `DROP`, `GONE`). |
-| `logz_query` | Query logs with LogQL or LogsQL syntax. |
-| `logz_context` | Fetch log lines within a time window around a timestamp. |
-| `tracez_search` | Search traces with TraceQL-style filters. |
-| `tracez_get` | Fetch a span tree by `trace_id` with correlated logs. |
-| `metricz_names` | List metric names and store stats. |
-| `metricz_query` | Query metrics with PromQL-style expressions. |
+| `logs_summarize` | Grouped log pattern summary with counts, severities, and an exemplar per pattern. |
+| `logs_diff` | Compare log patterns between baseline and target windows (`NEW`, `SPIKE`, `DROP`, `GONE`). |
+| `logs_query` | Query logs with LogQL or LogsQL syntax. |
+| `logs_context` | Fetch log lines within a time window around a timestamp. |
+| `traces_search` | Search traces with TraceQL-style filters. |
+| `traces_get` | Fetch a span tree by `trace_id` with correlated logs. |
+| `metrics_names` | List metric names and store stats. |
+| `metrics_query` | Query metrics with PromQL-style expressions. |
 | `otelier_correlate` | Correlate traces and logs around a unix timestamp. |
 | `otelier_sidecar_status` | Local store and OTLP forwarder status. |
 | `otelier_fleet_anomalies` | List tracked agents with loop or error anomalies. |

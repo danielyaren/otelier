@@ -11,7 +11,7 @@ pub const otlp_proto = @import("otlp_proto.zig");
 pub const bench = @import("bench.zig");
 pub const agent = @import("agent.zig");
 pub const mcp = @import("mcp.zig");
-pub const tracez = @import("tracez");
+pub const traces = @import("traces");
 
 test {
     std.testing.refAllDecls(@This());

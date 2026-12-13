@@ -485,11 +485,11 @@ fn readSlice(bytes: []const u8, pos: *usize, len: usize) ![]const u8 {
     return s;
 }
 
-test "tracez Store persist, reload, and Bloom-pruned getTrace" {
+test "traces Store persist, reload, and Bloom-pruned getTrace" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const test_dir = ".zig-cache/test_tracez_store";
+    const test_dir = ".zig-cache/test_traces_store";
     Io.Dir.cwd().deleteTree(io, test_dir) catch {};
     defer Io.Dir.cwd().deleteTree(io, test_dir) catch {};
 

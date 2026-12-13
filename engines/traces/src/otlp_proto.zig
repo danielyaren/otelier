@@ -318,7 +318,7 @@ test "OTLP Protobuf wire decoding round-trip" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const test_dir = ".zig-cache/test_tracez_proto";
+    const test_dir = ".zig-cache/test_traces_proto";
     std.Io.Dir.cwd().deleteTree(io, test_dir) catch {};
     defer std.Io.Dir.cwd().deleteTree(io, test_dir) catch {};
 

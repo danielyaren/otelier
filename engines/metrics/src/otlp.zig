@@ -22,53 +22,22 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
     for (res_metrics.items) |rm_item| {
         if (rm_item != .object) continue;
         const rm = rm_item.object;
-        var service_name: []const u8 = "unknown";
-        if (rm.get("resource")) |rv| {
-            if (rv == .object) {
-                if (rv.object.get("attributes")) |ra| {
-                    if (ra == .array) {
-                        for (ra.array.items) |av| {
-                            if (av != .object) continue;
-                            const aobj = av.object;
-                            const kv = aobj.get("key") orelse continue;
-                            if (kv != .string) continue;
-                            if (std.mem.eql(u8, kv.string, "service.name")) {
-                                if (aobj.get("value")) |vv| {
-                                    if (vv == .object) {
-                                        if (vv.object.get("stringValue")) |sv| {
-                                            if (sv == .string) service_name = sv.string;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        const service_name = extractServiceName(rm);
 
-        const sm_val_arr = rm.get("scopeMetrics") orelse continue;
-        if (sm_val_arr != .array) continue;
-        for (sm_val_arr.array.items) |sm_val| {
+        for (jsonArr(rm, "scopeMetrics") orelse continue) |sm_val| {
             if (sm_val != .object) continue;
-            const metrics_val = sm_val.object.get("metrics") orelse continue;
-            if (metrics_val != .array) continue;
-            for (metrics_val.array.items) |m_val| {
+            for (jsonArr(sm_val.object, "metrics") orelse continue) |m_val| {
                 if (m_val != .object) continue;
                 const mobj = m_val.object;
-                const name_v = mobj.get("name") orelse continue;
-                if (name_v != .string) continue;
-                const name = name_v.string;
+                const name = jsonStr(mobj, "name") orelse continue;
 
-                const dps_opt: ?std.json.Array = if (mobj.get("gauge")) |g|
-                    (if (g == .object) (if (g.object.get("dataPoints")) |d| (if (d == .array) d.array else null) else null) else null)
-                else if (mobj.get("sum")) |s|
-                    (if (s == .object) (if (s.object.get("dataPoints")) |d| (if (d == .array) d.array else null) else null) else null)
-                else
-                    null;
+                const dps = blk: {
+                    if (jsonObj(mobj, "gauge")) |g| break :blk jsonArr(g, "dataPoints");
+                    if (jsonObj(mobj, "sum")) |s| break :blk jsonArr(s, "dataPoints");
+                    break :blk null;
+                } orelse continue;
 
-                const dps = dps_opt orelse continue;
-                for (dps.items) |dp_val| {
+                for (dps) |dp_val| {
                     if (dp_val != .object) continue;
                     const dp = dp_val.object;
                     const ts_ms = parseTsMs(io, dp.get("timeUnixNano"));
@@ -76,23 +45,12 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
 
                     lbls.clearRetainingCapacity();
                     try lbls.append(allocator, .{ .key = "service", .value = service_name });
-                    if (dp.get("attributes")) |da| {
-                        if (da == .array) {
-                            for (da.array.items) |av| {
-                                if (av != .object) continue;
-                                const aobj = av.object;
-                                const kv = aobj.get("key") orelse continue;
-                                if (kv != .string) continue;
-                                if (aobj.get("value")) |vv| {
-                                    if (vv == .object) {
-                                        if (vv.object.get("stringValue")) |sv| {
-                                            if (sv == .string) {
-                                                try lbls.append(allocator, .{ .key = kv.string, .value = sv.string });
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                    for (jsonArr(dp, "attributes") orelse &.{}) |av| {
+                        if (av != .object) continue;
+                        const k = jsonStr(av.object, "key") orelse continue;
+                        const vv = jsonObj(av.object, "value") orelse continue;
+                        if (jsonStr(vv, "stringValue")) |sv| {
+                            try lbls.append(allocator, .{ .key = k, .value = sv });
                         }
                     }
                     try store.ingest(name, lbls.items, ts_ms, val);
@@ -102,6 +60,34 @@ pub fn ingestOtlpJson(allocator: Allocator, io: Io, store: *Store, body: []const
         }
     }
     return ingested;
+}
+
+fn jsonObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const v = obj.get(key) orelse return null;
+    return if (v == .object) v.object else null;
+}
+
+fn jsonArr(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
+}
+
+fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn extractServiceName(parent: std.json.ObjectMap) []const u8 {
+    const res = jsonObj(parent, "resource") orelse return "unknown";
+    const attrs = jsonArr(res, "attributes") orelse return "unknown";
+    for (attrs) |item| {
+        if (item != .object) continue;
+        const key = jsonStr(item.object, "key") orelse continue;
+        if (!std.mem.eql(u8, key, "service.name")) continue;
+        const val = jsonObj(item.object, "value") orelse continue;
+        if (jsonStr(val, "stringValue")) |sv| return sv;
+    }
+    return "unknown";
 }
 
 fn parseTsMs(io: Io, val: ?std.json.Value) i64 {

@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const logz = @import("logz");
+const logs_mod = @import("logs");
 
 pub const SignalKind = enum { logs, traces, metrics };
 
@@ -424,9 +424,9 @@ pub const FleetTracker = struct {
             if (idx > 0) try out.append(allocator, ',');
             idx += 1;
             try out.appendSlice(allocator, "{\"id\":");
-            try logz.server.appendJsonString(allocator, &out, e.id);
+            try logs_mod.server.appendJsonString(allocator, &out, e.id);
             try out.appendSlice(allocator, ",\"service\":");
-            try logz.server.appendJsonString(allocator, &out, e.service);
+            try logs_mod.server.appendJsonString(allocator, &out, e.service);
             try out.appendSlice(allocator, try std.fmt.bufPrint(
                 &nb,
                 ",\"last_seen_ms\":{d},\"traces\":{d},\"logs\":{d},\"metrics\":{d},\"errors\":{d},\"consecutive_errors\":{d},\"input_tokens\":{d},\"output_tokens\":{d},\"llm_calls\":{d},\"tool_calls\":{d},\"estimated_usd\":{d:.6},\"consecutive_tool_repeats\":{d},\"status\":\"{s}\",\"last_trace_id\":",

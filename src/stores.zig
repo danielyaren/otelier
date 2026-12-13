@@ -2,9 +2,9 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const logz = @import("logz");
-const metricz = @import("metricz");
-const tracez = @import("tracez");
+const logs_mod = @import("logs");
+const metrics_mod = @import("metrics");
+const traces_mod = @import("traces");
 const fleet_mod = @import("fleet.zig");
 const forwarder_mod = @import("forwarder.zig");
 
@@ -12,9 +12,9 @@ const FleetTracker = fleet_mod.FleetTracker;
 const Forwarder = forwarder_mod.Forwarder;
 
 pub const Stores = struct {
-    logs: logz.store.Store,
-    traces: tracez.store.Store,
-    metrics: metricz.store.Store,
+    logs: logs_mod.store.Store,
+    traces: traces_mod.store.Store,
+    metrics: metrics_mod.store.Store,
     logs_mu: Io.Mutex = .init,
     traces_mu: Io.Mutex = .init,
     metrics_mu: Io.Mutex = .init,
@@ -37,15 +37,15 @@ pub const Stores = struct {
         const mdir = try std.fmt.allocPrint(allocator, "{s}/metrics", .{base_dir});
         defer allocator.free(mdir);
 
-        var ls: logz.store.Store = try .open(allocator, io, ldir, .{
+        var ls: logs_mod.store.Store = try .open(allocator, io, ldir, .{
             .max_chunk_entries = 512,
         });
         errdefer ls.deinit();
-        var ts: tracez.store.Store = try .open(allocator, io, tdir, .{
+        var ts: traces_mod.store.Store = try .open(allocator, io, tdir, .{
             .max_block_spans = 1024,
         });
         errdefer ts.deinit();
-        const ms: metricz.store.Store = try .open(allocator, io, mdir, .{});
+        const ms: metrics_mod.store.Store = try .open(allocator, io, mdir, .{});
         return .{
             .logs = ls,
             .traces = ts,

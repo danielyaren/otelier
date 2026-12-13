@@ -27,7 +27,7 @@ pub fn serve(
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    try out.print("logz Web UI listening on http://{s}:{d}\n", .{ opts.host, opts.port });
+    try out.print("logs server listening on http://{s}:{d}\n", .{ opts.host, opts.port });
     try out.print("Press Ctrl+C to stop.\n", .{});
     try out.flush();
 
@@ -265,38 +265,11 @@ pub fn ingestOtlpLogsBody(
     for (res_logs.items) |rl_val| {
         if (rl_val != .object) continue;
         const rl = rl_val.object;
-        var service_name: []const u8 = "unknown";
-        if (rl.get("resource")) |rv| {
-            if (rv == .object) {
-                if (rv.object.get("attributes")) |ra| {
-                    if (ra == .array) {
-                        for (ra.array.items) |a_val| {
-                            if (a_val != .object) continue;
-                            const aobj = a_val.object;
-                            const kv = aobj.get("key") orelse continue;
-                            if (kv != .string) continue;
-                            if (std.mem.eql(u8, kv.string, "service.name")) {
-                                if (aobj.get("value")) |vv| {
-                                    if (vv == .object) {
-                                        if (vv.object.get("stringValue")) |sv| {
-                                            if (sv == .string) service_name = sv.string;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        const service_name = extractServiceName(rl);
 
-        const sl_arr_v = rl.get("scopeLogs") orelse continue;
-        if (sl_arr_v != .array) continue;
-        for (sl_arr_v.array.items) |sl_val| {
+        for (jsonArr(rl, "scopeLogs") orelse continue) |sl_val| {
             if (sl_val != .object) continue;
-            const recs_v = sl_val.object.get("logRecords") orelse continue;
-            if (recs_v != .array) continue;
-            for (recs_v.array.items) |rec_val| {
+            for (jsonArr(sl_val.object, "logRecords") orelse continue) |rec_val| {
                 if (rec_val != .object) continue;
                 const rec = rec_val.object;
                 var ts: i64 = Io.Timestamp.now(io, .real).toSeconds();
@@ -310,31 +283,27 @@ pub fn ingestOtlpLogsBody(
                 }
 
                 line_buf.clearRetainingCapacity();
-                if (rec.get("severityText")) |sv| {
-                    if (sv == .string and sv.string.len > 0) {
-                        try line_buf.appendSlice(allocator, sv.string);
+                if (jsonStr(rec, "severityText")) |sv| {
+                    if (sv.len > 0) {
+                        try line_buf.appendSlice(allocator, sv);
                         try line_buf.append(allocator, ' ');
                     }
                 }
-                if (rec.get("body")) |bv| {
-                    if (bv == .object) {
-                        if (bv.object.get("stringValue")) |sv| {
-                            if (sv == .string) try line_buf.appendSlice(allocator, sv.string);
-                        }
-                    } else if (bv == .string) {
-                        try line_buf.appendSlice(allocator, bv.string);
-                    }
+                if (jsonObj(rec, "body")) |bo| {
+                    if (jsonStr(bo, "stringValue")) |sv| try line_buf.appendSlice(allocator, sv);
+                } else if (jsonStr(rec, "body")) |bs| {
+                    try line_buf.appendSlice(allocator, bs);
                 }
-                if (rec.get("traceId")) |tid_v| {
-                    if (tid_v == .string and tid_v.string.len > 0) {
+                if (jsonStr(rec, "traceId")) |tid| {
+                    if (tid.len > 0) {
                         try line_buf.appendSlice(allocator, " trace_id=");
-                        try line_buf.appendSlice(allocator, tid_v.string);
+                        try line_buf.appendSlice(allocator, tid);
                     }
                 }
-                if (rec.get("spanId")) |sid_v| {
-                    if (sid_v == .string and sid_v.string.len > 0) {
+                if (jsonStr(rec, "spanId")) |sid| {
+                    if (sid.len > 0) {
                         try line_buf.appendSlice(allocator, " span_id=");
-                        try line_buf.appendSlice(allocator, sid_v.string);
+                        try line_buf.appendSlice(allocator, sid);
                     }
                 }
 
@@ -349,6 +318,34 @@ pub fn ingestOtlpLogsBody(
     }
     try store.flushWal();
     return ingested;
+}
+
+fn jsonObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const v = obj.get(key) orelse return null;
+    return if (v == .object) v.object else null;
+}
+
+fn jsonArr(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
+}
+
+fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn extractServiceName(parent: std.json.ObjectMap) []const u8 {
+    const res = jsonObj(parent, "resource") orelse return "unknown";
+    const attrs = jsonArr(res, "attributes") orelse return "unknown";
+    for (attrs) |item| {
+        if (item != .object) continue;
+        const key = jsonStr(item.object, "key") orelse continue;
+        if (!std.mem.eql(u8, key, "service.name")) continue;
+        const val = jsonObj(item.object, "value") orelse continue;
+        if (jsonStr(val, "stringValue")) |sv| return sv;
+    }
+    return "unknown";
 }
 
 fn buildSummarizeJson(allocator: Allocator, store: *const Store, raw_query: []const u8) ![]u8 {

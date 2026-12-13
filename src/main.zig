@@ -3,9 +3,9 @@ const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const logz = @import("logz");
-const metricz = @import("metricz");
-const tracez = @import("tracez");
+const logs_mod = @import("logs");
+const metrics_mod = @import("metrics");
+const traces_mod = @import("traces");
 const config_mod = @import("config.zig");
 const exec_mod = @import("exec.zig");
 const fleet_mod = @import("fleet.zig");
@@ -653,7 +653,7 @@ fn routeRequest(
     if (std.mem.eql(u8, path, "/v1/metrics") and req.head.method == .POST) {
         const raw_ct = req.head.content_type orelse "application/json";
         const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logz.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
+        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
             try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
@@ -681,9 +681,9 @@ fn routeRequest(
             stores.metrics_mu.lockUncancelable(io);
             defer stores.metrics_mu.unlock(io);
             break :blk (if (is_proto)
-                metricz.otlp_proto.ingestOtlpMetricsProto(allocator, io, &stores.metrics, eff_body)
+                metrics_mod.otlp_proto.ingestOtlpMetricsProto(allocator, io, &stores.metrics, eff_body)
             else
-                metricz.otlp.ingestOtlpJson(allocator, io, &stores.metrics, eff_body));
+                metrics_mod.otlp.ingestOtlpJson(allocator, io, &stores.metrics, eff_body));
         } catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
@@ -701,7 +701,7 @@ fn routeRequest(
     if (std.mem.eql(u8, path, "/v1/logs") and req.head.method == .POST) {
         const raw_ct = req.head.content_type orelse "application/json";
         const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logz.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
+        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
             try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
@@ -729,10 +729,10 @@ fn routeRequest(
             stores.logs_mu.lockUncancelable(io);
             defer stores.logs_mu.unlock(io);
             if (is_proto) {
-                break :blk logz.otlp_proto.ingestOtlpLogsProtoDetailed(allocator, io, &stores.logs, eff_body);
+                break :blk logs_mod.otlp_proto.ingestOtlpLogsProtoDetailed(allocator, io, &stores.logs, eff_body);
             }
-            const c = logz.server.ingestOtlpLogsBody(allocator, io, &stores.logs, eff_body, false) catch |err| break :blk err;
-            break :blk logz.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectLogError(eff_body) };
+            const c = logs_mod.server.ingestOtlpLogsBody(allocator, io, &stores.logs, eff_body, false) catch |err| break :blk err;
+            break :blk logs_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectLogError(eff_body) };
         } catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"OTLP logs error: {s}\"}}", .{@errorName(err)}) catch "{}";
@@ -752,7 +752,7 @@ fn routeRequest(
     if (std.mem.eql(u8, path, "/v1/traces") and req.head.method == .POST) {
         const raw_ct = req.head.content_type orelse "application/json";
         const ct_is_proto = std.mem.indexOf(u8, raw_ct, "protobuf") != null;
-        const body = logz.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
+        const body = logs_mod.server.readRequestBodyDecoded(allocator, req, 32 * 1024 * 1024) catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"Decode error: {s}\"}}", .{@errorName(err)}) catch "{}";
             try respondJson(req, .bad_request, msg, http_cfg.cors_origin);
@@ -780,10 +780,10 @@ fn routeRequest(
             stores.traces_mu.lockUncancelable(io);
             defer stores.traces_mu.unlock(io);
             if (is_proto) {
-                break :blk tracez.otlp_proto.ingestOtlpProtoDetailed(allocator, &stores.traces, eff_body);
+                break :blk traces_mod.otlp_proto.ingestOtlpProtoDetailed(allocator, &stores.traces, eff_body);
             }
-            const c = tracez.otlp.ingestOtlpJson(allocator, &stores.traces, eff_body) catch |err| break :blk err;
-            break :blk tracez.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectTraceError(eff_body) };
+            const c = traces_mod.otlp.ingestOtlpJson(allocator, &stores.traces, eff_body) catch |err| break :blk err;
+            break :blk traces_mod.otlp_proto.IngestResult{ .count = c, .has_error = forwarder_mod.detectTraceError(eff_body) };
         } catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
@@ -804,7 +804,7 @@ fn routeRequest(
         const body = blk: {
             stores.metrics_mu.lockUncancelable(io);
             defer stores.metrics_mu.unlock(io);
-            break :blk try metricz.otlp.buildNamesJson(allocator, &stores.metrics);
+            break :blk try metrics_mod.otlp.buildNamesJson(allocator, &stores.metrics);
         };
         defer allocator.free(body);
         try respondJson(req, .ok, body, http_cfg.cors_origin);
@@ -815,7 +815,7 @@ fn routeRequest(
         const body = blk: {
             stores.metrics_mu.lockUncancelable(io);
             defer stores.metrics_mu.unlock(io);
-            break :blk try metricz.otlp.buildStatsJson(allocator, &stores.metrics);
+            break :blk try metrics_mod.otlp.buildStatsJson(allocator, &stores.metrics);
         };
         defer allocator.free(body);
         try respondJson(req, .ok, body, http_cfg.cors_origin);
@@ -824,7 +824,7 @@ fn routeRequest(
 
     if (std.mem.eql(u8, path, "/api/metrics/query")) {
         const q_raw = getParam(raw_query, "q") orelse "";
-        const q_dec = try logz.server.percentDecodeAlloc(allocator, q_raw);
+        const q_dec = try logs_mod.server.percentDecodeAlloc(allocator, q_raw);
         defer allocator.free(q_dec);
         const start_ms = if (getParam(raw_query, "from")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.minInt(i64) else std.math.minInt(i64);
         const end_ms = if (getParam(raw_query, "to")) |s| std.fmt.parseInt(i64, s, 10) catch std.math.maxInt(i64) else std.math.maxInt(i64);
@@ -832,7 +832,7 @@ fn routeRequest(
         const body = blk: {
             stores.metrics_mu.lockUncancelable(io);
             defer stores.metrics_mu.unlock(io);
-            break :blk metricz.otlp.buildQueryJson(allocator, &stores.metrics, q_dec, start_ms, end_ms);
+            break :blk metrics_mod.otlp.buildQueryJson(allocator, &stores.metrics, q_dec, start_ms, end_ms);
         } catch |err| {
             var eb: [128]u8 = undefined;
             const msg = std.fmt.bufPrint(&eb, "{{\"error\":\"{s}\"}}", .{@errorName(err)}) catch "{}";
@@ -850,13 +850,13 @@ fn routeRequest(
     {
         stores.traces_mu.lockUncancelable(io);
         defer stores.traces_mu.unlock(io);
-        try tracez.otlp.handleRequest(allocator, &stores.traces, req);
+        try traces_mod.otlp.handleRequest(allocator, &stores.traces, req);
         return;
     }
 
     stores.logs_mu.lockUncancelable(io);
     defer stores.logs_mu.unlock(io);
-    try logz.server.handleRequest(allocator, io, &stores.logs, req);
+    try logs_mod.server.handleRequest(allocator, io, &stores.logs, req);
 }
 
 fn buildSidecarStatusJson(allocator: Allocator, io: Io, stores: *Stores) ![]u8 {
@@ -901,7 +901,7 @@ fn buildSidecarStatusJson(allocator: Allocator, io: Io, stores: *Stores) ![]u8 {
         },
     ));
     if (stores.forwarder.config.endpoint) |ep| {
-        try logz.server.appendJsonString(allocator, &out, ep);
+        try logs_mod.server.appendJsonString(allocator, &out, ep);
     } else {
         try out.appendSlice(allocator, "null");
     }
@@ -933,7 +933,7 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
     var svc_decoded: ?[]u8 = null;
     defer if (svc_decoded) |sd| allocator.free(sd);
     if (svc_raw) |s| {
-        if (s.len > 0) svc_decoded = try logz.server.percentDecodeAlloc(allocator, s);
+        if (s.len > 0) svc_decoded = try logs_mod.server.percentDecodeAlloc(allocator, s);
     }
     const svc: ?[]const u8 = svc_decoded;
 
@@ -956,16 +956,16 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
         allocator.free(traces);
     }
 
-    var matchers_buf: [1]logz.query.LabelMatcher = undefined;
-    const matchers: []logz.query.LabelMatcher = if (svc) |s| blk: {
+    var matchers_buf: [1]logs_mod.query.LabelMatcher = undefined;
+    const matchers: []logs_mod.query.LabelMatcher = if (svc) |s| blk: {
         matchers_buf[0] = .{ .key = "app", .value = s, .op = .eq };
         break :blk matchers_buf[0..1];
     } else &.{};
-    const lq: logz.query.Query = .{
+    const lq: logs_mod.query.Query = .{
         .label_matchers = matchers,
         .line_filters = &.{},
     };
-    var logs = try logz.query.execute(allocator, &stores.logs, lq, .{
+    var logs = try logs_mod.query.execute(allocator, &stores.logs, lq, .{
         .start_ts = start_s,
         .end_ts = end_s,
         .limit = 30,
@@ -979,13 +979,13 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
     try out.appendSlice(allocator, "{\"traces\":[");
     for (traces, 0..) |h, i| {
         if (i > 0) try out.append(allocator, ',');
-        const hex = tracez.span.formatHex(16, h.trace_id);
+        const hex = traces_mod.span.formatHex(16, h.trace_id);
         try out.appendSlice(allocator, "{\"traceId\":\"");
         try out.appendSlice(allocator, &hex);
         try out.appendSlice(allocator, "\",\"rootService\":");
-        try logz.server.appendJsonString(allocator, &out, h.root_service);
+        try logs_mod.server.appendJsonString(allocator, &out, h.root_service);
         try out.appendSlice(allocator, ",\"rootName\":");
-        try logz.server.appendJsonString(allocator, &out, h.root_name);
+        try logs_mod.server.appendJsonString(allocator, &out, h.root_name);
         try out.appendSlice(allocator, try std.fmt.bufPrint(
             &nb,
             ",\"startNs\":{d},\"durationNs\":{d},\"spanCount\":{d},\"hasError\":{s}}}",
@@ -996,9 +996,9 @@ fn buildCorrelateJson(allocator: Allocator, stores: *const Stores, raw_query: []
     for (logs.matches, 0..) |m, i| {
         if (i > 0) try out.append(allocator, ',');
         try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{{\"ts\":{d},\"stream\":", .{m.ts}));
-        try logz.server.appendJsonString(allocator, &out, m.stream);
+        try logs_mod.server.appendJsonString(allocator, &out, m.stream);
         try out.appendSlice(allocator, ",\"line\":");
-        try logz.server.appendJsonString(allocator, &out, m.line);
+        try logs_mod.server.appendJsonString(allocator, &out, m.line);
         try out.append(allocator, '}');
     }
     try out.appendSlice(allocator, "]}");

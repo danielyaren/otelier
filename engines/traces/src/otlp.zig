@@ -2,7 +2,7 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const tracez_block = @import("block.zig");
+const block_mod = @import("block.zig");
 const otlp_proto = @import("otlp_proto.zig");
 const span_mod = @import("span.zig");
 const store_mod = @import("store.zig");
@@ -28,7 +28,7 @@ pub fn serve(
     var listener = try addr.listen(io, .{ .reuse_address = true });
     defer listener.deinit(io);
 
-    try out.print("tracez OTLP/HTTP server listening on http://{s}:{d}\n", .{ opts.host, opts.port });
+    try out.print("traces OTLP/HTTP server listening on http://{s}:{d}\n", .{ opts.host, opts.port });
     try out.print("  POST /v1/traces           (OpenTelemetry OTLP/HTTP JSON)\n", .{});
     try out.print("  GET  /api/traces/<hex_id> (Bloom-pruned trace lookup)\n", .{});
     try out.print("  GET  /api/stats           (Store metrics)\n", .{});
@@ -144,7 +144,7 @@ pub fn handleRequest(allocator: Allocator, store: *Store, req: *std.http.Server.
     }
 
     if (std.mem.eql(u8, path, "/api/search")) {
-        var filter: tracez_block.SearchFilter = .{ .limit = 50 };
+        var filter: block_mod.SearchFilter = .{ .limit = 50 };
         var decoded_q: ?[]u8 = null;
         defer if (decoded_q) |dq| allocator.free(dq);
 
@@ -356,54 +356,24 @@ pub fn ingestOtlpJson(allocator: Allocator, store: *Store, body: []const u8) !us
     for (res_spans.items) |rs_val| {
         if (rs_val != .object) continue;
         const rs = rs_val.object;
-        var service_name: []const u8 = "unknown";
-        if (rs.get("resource")) |res_v| {
-            if (res_v == .object) {
-                if (res_v.object.get("attributes")) |ra| {
-                    if (ra == .array) {
-                        for (ra.array.items) |a_val| {
-                            if (a_val != .object) continue;
-                            const aobj = a_val.object;
-                            const kv = aobj.get("key") orelse continue;
-                            if (kv != .string) continue;
-                            if (std.mem.eql(u8, kv.string, "service.name")) {
-                                if (aobj.get("value")) |vv| {
-                                    if (vv == .object) {
-                                        if (vv.object.get("stringValue")) |sv| {
-                                            if (sv == .string) service_name = sv.string;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        const service_name = extractServiceName(rs);
 
-        const ss_arr_v = rs.get("scopeSpans") orelse continue;
-        if (ss_arr_v != .array) continue;
-        for (ss_arr_v.array.items) |ss_val| {
+        for (jsonArr(rs, "scopeSpans") orelse continue) |ss_val| {
             if (ss_val != .object) continue;
-            const spans_v = ss_val.object.get("spans") orelse continue;
-            if (spans_v != .array) continue;
-            for (spans_v.array.items) |sp_val| {
+            for (jsonArr(ss_val.object, "spans") orelse continue) |sp_val| {
                 if (sp_val != .object) continue;
                 const sp = sp_val.object;
-                const tid_v = sp.get("traceId") orelse continue;
-                const sid_v = sp.get("spanId") orelse continue;
-                if (tid_v != .string or sid_v != .string) continue;
-                const tid = try span_mod.parseHex(16, tid_v.string);
-                const sid = try span_mod.parseHex(8, sid_v.string);
+                const tid_hex = jsonStr(sp, "traceId") orelse continue;
+                const sid_hex = jsonStr(sp, "spanId") orelse continue;
+                const tid = try span_mod.parseHex(16, tid_hex);
+                const sid = try span_mod.parseHex(8, sid_hex);
 
-                const pid: span_mod.SpanId = if (sp.get("parentSpanId")) |pv| blk: {
-                    if (pv == .string and pv.string.len == 16) {
-                        break :blk try span_mod.parseHex(8, pv.string);
-                    }
-                    break :blk span_mod.empty_span_id;
-                } else span_mod.empty_span_id;
+                const pid: span_mod.SpanId = if (jsonStr(sp, "parentSpanId")) |ps|
+                    (if (ps.len == 16) try span_mod.parseHex(8, ps) else span_mod.empty_span_id)
+                else
+                    span_mod.empty_span_id;
 
-                const name = if (sp.get("name")) |nv| (if (nv == .string) nv.string else "unnamed") else "unnamed";
+                const name = jsonStr(sp, "name") orelse "unnamed";
                 const start_ns = try parseOtlpNano(sp.get("startTimeUnixNano"));
                 const end_ns = try parseOtlpNano(sp.get("endTimeUnixNano"));
 
@@ -414,46 +384,33 @@ pub fn ingestOtlpJson(allocator: Allocator, store: *Store, body: []const u8) !us
                     break :blk .unspecified;
                 } else .unspecified;
 
-                const status: span_mod.StatusCode = if (sp.get("status")) |sv| blk: {
-                    if (sv == .object) {
-                        if (sv.object.get("code")) |cv| {
-                            if (cv == .integer and cv.integer >= 0 and cv.integer <= 2) {
-                                break :blk @fromBackingInt(@intCast(@as(u8, @intCast(cv.integer))));
-                            }
+                const status: span_mod.StatusCode = if (jsonObj(sp, "status")) |so| blk: {
+                    if (so.get("code")) |cv| {
+                        if (cv == .integer and cv.integer >= 0 and cv.integer <= 2) {
+                            break :blk @fromBackingInt(@intCast(@as(u8, @intCast(cv.integer))));
                         }
                     }
                     break :blk .unset;
                 } else .unset;
 
                 attrs_buf.clearRetainingCapacity();
-                if (sp.get("attributes")) |av| {
-                    if (av == .array) {
-                        for (av.array.items) |a_item| {
-                            if (a_item != .object) continue;
-                            const aobj = a_item.object;
-                            const kv = aobj.get("key") orelse continue;
-                            if (kv != .string) continue;
-                            const k = kv.string;
-                            const vv_raw = aobj.get("value") orelse continue;
-                            if (vv_raw != .object) continue;
-                            const vv = vv_raw.object;
-                            if (vv.get("stringValue")) |sv| {
-                                if (sv == .string) {
-                                    try attrs_buf.append(allocator, .{ .key = k, .value = sv.string });
-                                }
-                            } else if (vv.get("intValue")) |iv| {
-                                if (iv == .string) {
-                                    try attrs_buf.append(allocator, .{ .key = k, .value = iv.string });
-                                } else if (iv == .integer) {
-                                    const s = try std.fmt.allocPrint(allocator, "{d}", .{iv.integer});
-                                    try num_strings.append(allocator, s);
-                                    try attrs_buf.append(allocator, .{ .key = k, .value = s });
-                                }
-                            } else if (vv.get("boolValue")) |bv| {
-                                if (bv == .bool) {
-                                    try attrs_buf.append(allocator, .{ .key = k, .value = if (bv.bool) "true" else "false" });
-                                }
-                            }
+                for (jsonArr(sp, "attributes") orelse &.{}) |a_item| {
+                    if (a_item != .object) continue;
+                    const k = jsonStr(a_item.object, "key") orelse continue;
+                    const vv = jsonObj(a_item.object, "value") orelse continue;
+                    if (jsonStr(vv, "stringValue")) |sv| {
+                        try attrs_buf.append(allocator, .{ .key = k, .value = sv });
+                    } else if (vv.get("intValue")) |iv| {
+                        if (iv == .string) {
+                            try attrs_buf.append(allocator, .{ .key = k, .value = iv.string });
+                        } else if (iv == .integer) {
+                            const s = try std.fmt.allocPrint(allocator, "{d}", .{iv.integer});
+                            try num_strings.append(allocator, s);
+                            try attrs_buf.append(allocator, .{ .key = k, .value = s });
+                        }
+                    } else if (vv.get("boolValue")) |bv| {
+                        if (bv == .bool) {
+                            try attrs_buf.append(allocator, .{ .key = k, .value = if (bv.bool) "true" else "false" });
                         }
                     }
                 }
@@ -478,6 +435,34 @@ pub fn ingestOtlpJson(allocator: Allocator, store: *Store, body: []const u8) !us
     return ingested;
 }
 
+fn jsonObj(obj: std.json.ObjectMap, key: []const u8) ?std.json.ObjectMap {
+    const v = obj.get(key) orelse return null;
+    return if (v == .object) v.object else null;
+}
+
+fn jsonArr(obj: std.json.ObjectMap, key: []const u8) ?[]const std.json.Value {
+    const v = obj.get(key) orelse return null;
+    return if (v == .array) v.array.items else null;
+}
+
+fn jsonStr(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
+    const v = obj.get(key) orelse return null;
+    return if (v == .string) v.string else null;
+}
+
+fn extractServiceName(parent: std.json.ObjectMap) []const u8 {
+    const res = jsonObj(parent, "resource") orelse return "unknown";
+    const attrs = jsonArr(res, "attributes") orelse return "unknown";
+    for (attrs) |item| {
+        if (item != .object) continue;
+        const key = jsonStr(item.object, "key") orelse continue;
+        if (!std.mem.eql(u8, key, "service.name")) continue;
+        const val = jsonObj(item.object, "value") orelse continue;
+        if (jsonStr(val, "stringValue")) |sv| return sv;
+    }
+    return "unknown";
+}
+
 fn parseOtlpNano(val: ?std.json.Value) !u64 {
     const v = val orelse return 0;
     return switch (v) {
@@ -494,7 +479,7 @@ test "OTLP JSON ingestion round-trip" {
     const alloc = std.testing.allocator;
     const io = std.testing.io;
 
-    const test_dir = ".zig-cache/test_tracez_otlp";
+    const test_dir = ".zig-cache/test_traces_otlp";
     Io.Dir.cwd().deleteTree(io, test_dir) catch {};
     defer Io.Dir.cwd().deleteTree(io, test_dir) catch {};
 

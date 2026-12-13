@@ -2,8 +2,8 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-const logz = @import("logz");
-const tracez = @import("tracez");
+const logs_mod = @import("logs");
+const traces_mod = @import("traces");
 
 const CapturedLine = struct {
     ts_ns: i64,
@@ -138,12 +138,12 @@ pub fn run(allocator: Allocator, io: Io, args: []const []const u8, out: *Io.Writ
     const start_ns_i: i64 = @intCast(Io.Timestamp.now(io, .real).toNanoseconds());
     const start_ns: u64 = if (start_ns_i > 0) @intCast(start_ns_i) else 0;
 
-    var tid: tracez.span.TraceId = undefined;
-    var sid: tracez.span.SpanId = undefined;
+    var tid: traces_mod.span.TraceId = undefined;
+    var sid: traces_mod.span.SpanId = undefined;
     io.random(&tid);
     io.random(&sid);
-    const tid_hex = tracez.span.formatHex(16, tid);
-    const sid_hex = tracez.span.formatHex(8, sid);
+    const tid_hex = traces_mod.span.formatHex(16, tid);
+    const sid_hex = traces_mod.span.formatHex(8, sid);
 
     var child = try std.process.spawn(io, .{
         .argv = cmd_argv,
@@ -241,13 +241,13 @@ fn buildTraceSpanJson(
     var nb: [64]u8 = undefined;
 
     try out.appendSlice(allocator, "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, service);
+    try logs_mod.server.appendJsonString(allocator, &out, service);
     try out.appendSlice(allocator, "}}]},\"scopeSpans\":[{\"spans\":[{\"traceId\":\"");
     try out.appendSlice(allocator, tid_hex);
     try out.appendSlice(allocator, "\",\"spanId\":\"");
     try out.appendSlice(allocator, sid_hex);
     try out.appendSlice(allocator, "\",\"name\":");
-    try logz.server.appendJsonString(allocator, &out, span_name);
+    try logs_mod.server.appendJsonString(allocator, &out, span_name);
     try out.appendSlice(allocator, ",\"kind\":1,\"startTimeUnixNano\":\"");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d}", .{start_ns}));
     try out.appendSlice(allocator, "\",\"endTimeUnixNano\":\"");
@@ -255,7 +255,7 @@ fn buildTraceSpanJson(
     try out.appendSlice(allocator, "\",\"status\":{\"code\":");
     try out.appendSlice(allocator, if (exit_code == 0) "1" else "2");
     try out.appendSlice(allocator, "},\"attributes\":[{\"key\":\"process.command\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, cmd_str);
+    try logs_mod.server.appendJsonString(allocator, &out, cmd_str);
     try out.appendSlice(allocator, "}},{\"key\":\"process.exit_code\",\"value\":{\"intValue\":\"");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d}", .{exit_code}));
     try out.appendSlice(allocator, "\"}},{\"key\":\"process.stdout_lines\",\"value\":{\"intValue\":\"");
@@ -335,7 +335,7 @@ fn sendLogs(
     var nb: [64]u8 = undefined;
 
     try out.appendSlice(allocator, "{\"resourceLogs\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, service);
+    try logs_mod.server.appendJsonString(allocator, &out, service);
     try out.appendSlice(allocator, "}}]},\"scopeLogs\":[{\"logRecords\":[");
 
     for (lines, 0..) |l, idx| {
@@ -352,7 +352,7 @@ fn sendLogs(
         try out.appendSlice(allocator, "\",\"severityText\":\"");
         try out.appendSlice(allocator, sev);
         try out.appendSlice(allocator, "\",\"body\":{\"stringValue\":");
-        try logz.server.appendJsonString(allocator, &out, l.text);
+        try logs_mod.server.appendJsonString(allocator, &out, l.text);
         try out.appendSlice(allocator, "},\"traceId\":\"");
         try out.appendSlice(allocator, tid_hex);
         try out.appendSlice(allocator, "\",\"spanId\":\"");
@@ -380,7 +380,7 @@ fn sendMetrics(
     var nb: [512]u8 = undefined;
 
     try out.appendSlice(allocator, "{\"resourceMetrics\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, service);
+    try logs_mod.server.appendJsonString(allocator, &out, service);
     try out.appendSlice(allocator, "}}]},\"scopeMetrics\":[{\"metrics\":[");
 
     // exec_duration_ms
@@ -389,7 +389,7 @@ fn sendMetrics(
     try out.appendSlice(allocator, "\",\"asDouble\":");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d:.3}", .{dur_ms}));
     try out.appendSlice(allocator, ",\"attributes\":[{\"key\":\"command\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, span_name);
+    try logs_mod.server.appendJsonString(allocator, &out, span_name);
     try out.appendSlice(allocator, "}}]}]}},");
 
     // exec_exit_code
@@ -398,7 +398,7 @@ fn sendMetrics(
     try out.appendSlice(allocator, "\",\"asDouble\":");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d}", .{exit_code}));
     try out.appendSlice(allocator, ",\"attributes\":[{\"key\":\"command\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, span_name);
+    try logs_mod.server.appendJsonString(allocator, &out, span_name);
     try out.appendSlice(allocator, "}}]}]}},");
 
     // exec_output_lines
@@ -407,7 +407,7 @@ fn sendMetrics(
     try out.appendSlice(allocator, "\",\"asDouble\":");
     try out.appendSlice(allocator, try std.fmt.bufPrint(&nb, "{d}", .{total_lines}));
     try out.appendSlice(allocator, ",\"attributes\":[{\"key\":\"command\",\"value\":{\"stringValue\":");
-    try logz.server.appendJsonString(allocator, &out, span_name);
+    try logs_mod.server.appendJsonString(allocator, &out, span_name);
     try out.appendSlice(allocator, "}}]}]}}]}]}]}");
 
     try postOtlpJson(allocator, client, endpoint, "/v1/metrics", out.items);
