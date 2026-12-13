@@ -1,0 +1,116 @@
+const std = @import("std");
+const Io = std.Io;
+const Allocator = std.mem.Allocator;
+
+const logz = @import("logz");
+const metricz = @import("metricz");
+const tracez = @import("tracez");
+const fleet_mod = @import("fleet.zig");
+const forwarder_mod = @import("forwarder.zig");
+
+const FleetTracker = fleet_mod.FleetTracker;
+const Forwarder = forwarder_mod.Forwarder;
+
+pub const Stores = struct {
+    logs: logz.store.Store,
+    traces: tracez.store.Store,
+    metrics: metricz.store.Store,
+    logs_mu: Io.Mutex = .init,
+    traces_mu: Io.Mutex = .init,
+    metrics_mu: Io.Mutex = .init,
+    forwarder: Forwarder,
+    fleet: FleetTracker,
+    max_bytes: u64 = 0,
+    ttl_sec: i64 = 0,
+    pruned_total: std.atomic.Value(u64) = .init(0),
+
+    pub fn open(
+        allocator: Allocator,
+        io: Io,
+        base_dir: []const u8,
+        fwd_cfg: forwarder_mod.Config,
+    ) !Stores {
+        const ldir = try std.fmt.allocPrint(allocator, "{s}/logs", .{base_dir});
+        defer allocator.free(ldir);
+        const tdir = try std.fmt.allocPrint(allocator, "{s}/traces", .{base_dir});
+        defer allocator.free(tdir);
+        const mdir = try std.fmt.allocPrint(allocator, "{s}/metrics", .{base_dir});
+        defer allocator.free(mdir);
+
+        var ls: logz.store.Store = try .open(allocator, io, ldir, .{
+            .max_chunk_entries = 512,
+        });
+        errdefer ls.deinit();
+        var ts: tracez.store.Store = try .open(allocator, io, tdir, .{
+            .max_block_spans = 1024,
+        });
+        errdefer ts.deinit();
+        const ms: metricz.store.Store = try .open(allocator, io, mdir, .{});
+        return .{
+            .logs = ls,
+            .traces = ts,
+            .metrics = ms,
+            .forwarder = Forwarder.init(allocator, io, fwd_cfg),
+            .fleet = FleetTracker.init(allocator, io),
+        };
+    }
+
+    pub fn flushAll(self: *Stores, io: Io) void {
+        self.logs_mu.lockUncancelable(io);
+        self.logs.flush() catch {};
+        self.logs_mu.unlock(io);
+        self.traces_mu.lockUncancelable(io);
+        self.traces.flush() catch {};
+        self.traces_mu.unlock(io);
+        self.metrics_mu.lockUncancelable(io);
+        self.metrics.flush() catch {};
+        self.metrics_mu.unlock(io);
+    }
+
+    pub fn pruneNow(self: *Stores, io: Io) usize {
+        if (self.max_bytes == 0 and self.ttl_sec <= 0) return 0;
+        const now_sec: i64 = Io.Timestamp.now(io, .real).toSeconds();
+        const min_log_ts: i64 = if (self.ttl_sec > 0) now_sec -| self.ttl_sec else std.math.minInt(i64);
+        const min_trace_ns: u64 = if (self.ttl_sec > 0 and now_sec > self.ttl_sec)
+            @as(u64, @intCast(now_sec - self.ttl_sec)) *| 1_000_000_000
+        else
+            0;
+        const min_metric_ms: i64 = if (self.ttl_sec > 0) (now_sec -| self.ttl_sec) *| 1000 else std.math.minInt(i64);
+
+        const log_cap: u64 = if (self.max_bytes > 0) @max(4096, (self.max_bytes * 50) / 100) else 0;
+        const trace_cap: u64 = if (self.max_bytes > 0) @max(4096, (self.max_bytes * 35) / 100) else 0;
+        const metric_cap: u64 = if (self.max_bytes > 0) @max(4096, (self.max_bytes * 15) / 100) else 0;
+
+        var total: usize = 0;
+        {
+            self.logs_mu.lockUncancelable(io);
+            defer self.logs_mu.unlock(io);
+            self.logs.flush() catch {};
+            total += self.logs.prune(min_log_ts, log_cap) catch 0;
+        }
+        {
+            self.traces_mu.lockUncancelable(io);
+            defer self.traces_mu.unlock(io);
+            self.traces.flush() catch {};
+            total += self.traces.prune(min_trace_ns, trace_cap) catch 0;
+        }
+        {
+            self.metrics_mu.lockUncancelable(io);
+            defer self.metrics_mu.unlock(io);
+            self.metrics.flush() catch {};
+            total += self.metrics.prune(min_metric_ms, metric_cap) catch 0;
+        }
+        if (total > 0) {
+            _ = self.pruned_total.fetchAdd(@intCast(total), .monotonic);
+        }
+        return total;
+    }
+
+    pub fn deinit(self: *Stores) void {
+        self.forwarder.stop();
+        self.fleet.deinit();
+        self.logs.deinit();
+        self.traces.deinit();
+        self.metrics.deinit();
+    }
+};

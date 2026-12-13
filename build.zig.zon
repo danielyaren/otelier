@@ -1,0 +1,15 @@
+.{
+    .name = .otelier,
+    .version = "0.1.0",
+    .fingerprint = 0xb184637e0cfbe0af,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "engines",
+        "README.md",
+        "LICENSE",
+    },
+}

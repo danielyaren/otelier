@@ -1,0 +1,35 @@
+{
+  "sample_ok": 0.1,
+  "always_on_error": true,
+  "scrub": {
+    "enabled": true,
+    "bearer": true,
+    "aws": true,
+    "defaults": true,
+    "prefixes": [
+      { "prefix": "xoxb-", "replacement": "[REDACTED_SLACK]", "min_len": 12 },
+      { "prefix": "sk-ant-", "replacement": "[REDACTED_ANTHROPIC]", "min_len": 12 },
+      "pk_live_"
+    ]
+  },
+  "max_mb": 32,
+  "ttl": 1800,
+  "targets": [
+    {
+      "url": "https://otlp-gateway-prod-us-east-0.grafana.net/otlp",
+      "headers": {
+        "Authorization": "Basic cmVwbGFjZV9tZQ=="
+      },
+      "signals": ["metrics", "traces"],
+      "on_error_only": false
+    },
+    {
+      "url": "http://127.0.0.1:4320",
+      "headers": {
+        "X-Scope-OrgID": "agents"
+      },
+      "signals": ["logs", "traces"],
+      "on_error_only": true
+    }
+  ]
+}

@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Run unit tests
+        run: zig build test
+
+      - name: Build ReleaseSafe binary
+        run: zig build -Doptimize=ReleaseSafe
+
+      - name: Cross-compile static Linux musl binary
+        run: zig build -Dtarget=x86_64-linux-musl -Doptimize=ReleaseSafe

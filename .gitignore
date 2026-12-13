@@ -1,0 +1,19 @@
+# Zig
+.zig-cache/
+zig-cache/
+zig-out/
+zig-out-*/
+
+# Runtime data
+/otelier_data/
+/data/
+*.bin
+
+# OS & editors
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
